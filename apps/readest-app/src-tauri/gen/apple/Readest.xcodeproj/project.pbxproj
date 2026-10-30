@@ -72,6 +72,7 @@
 
 /* Begin PBXFileReference section */
 		092369AA44558E8949D2757A /* mod.rs */ = {isa = PBXFileReference; path = mod.rs; sourceTree = "<group>"; };
+		09AAD9579D394B22836FA014 /* linux_single_instance.rs */ = {isa = PBXFileReference; path = linux_single_instance.rs; sourceTree = "<group>"; };
 		0D92FB4C40585EDE819D6BA8 /* backup_zip.rs */ = {isa = PBXFileReference; path = backup_zip.rs; sourceTree = "<group>"; };
 		0EB90B3B3C88D7C6ABEDF11E /* menu.rs */ = {isa = PBXFileReference; path = menu.rs; sourceTree = "<group>"; };
 		0F0D4492F8DDE94F4DC4854F /* safari_auth.rs */ = {isa = PBXFileReference; path = safari_auth.rs; sourceTree = "<group>"; };
@@ -115,6 +116,7 @@
 		806FEDFF1D14FC258DA1A7A0 /* MediaPlayer.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MediaPlayer.framework; path = System/Library/Frameworks/MediaPlayer.framework; sourceTree = SDKROOT; };
 		873BB175A0D9F18545083504 /* cover_thumbnail.rs */ = {isa = PBXFileReference; path = cover_thumbnail.rs; sourceTree = "<group>"; };
 		93460D5281B9FD6211B45C72 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		945F4A791CD17DC6AA58DE35 /* file_reveal.rs */ = {isa = PBXFileReference; path = file_reveal.rs; sourceTree = "<group>"; };
 		983AD7B7F8D8B9BF527EF05D /* traffic_light.rs */ = {isa = PBXFileReference; path = traffic_light.rs; sourceTree = "<group>"; };
 		9B00698C6D8D59E6093819A0 /* range_file.rs */ = {isa = PBXFileReference; path = range_file.rs; sourceTree = "<group>"; };
 		9B22460180952B7C3F11DE9D /* main.rs */ = {isa = PBXFileReference; path = main.rs; sourceTree = "<group>"; };
@@ -129,7 +131,6 @@
 		AF314D0DE71EED6A946E0616 /* mobi_parser.rs */ = {isa = PBXFileReference; path = mobi_parser.rs; sourceTree = "<group>"; };
 		B16A12C78C47C4990EB4A028 /* apple_auth.rs */ = {isa = PBXFileReference; path = apple_auth.rs; sourceTree = "<group>"; };
 		B42BFD7AF06863E285231951 /* service.rs */ = {isa = PBXFileReference; path = service.rs; sourceTree = "<group>"; };
-		B54784C0F9E4197FF454E3C0 /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
 		BAD20961DC66C6D576E1F60B /* ReadestWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ReadestWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		BCA8326B80185C005BAEFBEE /* browser_cookies_macos.rs */ = {isa = PBXFileReference; path = browser_cookies_macos.rs; sourceTree = "<group>"; };
 		BF6CBF86E39770276E8FAFB4 /* sentry_config.rs */ = {isa = PBXFileReference; path = sentry_config.rs; sourceTree = "<group>"; };
@@ -141,6 +142,7 @@
 		DA8D2624D1A25038720CB179 /* web_browser_chrome.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = web_browser_chrome.js; sourceTree = "<group>"; };
 		DA9FF95ECB8485429A7B000C /* media_proxy.rs */ = {isa = PBXFileReference; path = media_proxy.rs; sourceTree = "<group>"; };
 		DAC68A4107C30410409E5506 /* Readest_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Readest_iOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		E18877699283E92BD538D5A3 /* eink_identity.rs */ = {isa = PBXFileReference; path = eink_identity.rs; sourceTree = "<group>"; };
 		E4CB13FE16F5D99107B056A7 /* ReadingWidgetProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingWidgetProvider.swift; sourceTree = "<group>"; };
 		E5F4A6E57CB4895FFFBC2DE8 /* ShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		EF6CC501CA70CA9BBEA6F3D9 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
@@ -242,14 +244,6 @@
 			path = android;
 			sourceTree = "<group>";
 		};
-		2FB21E2BD03D75C169D20A5E /* arm64 */ = {
-			isa = PBXGroup;
-			children = (
-				3E60E9E90FC306D4F0F35FDF /* release */,
-			);
-			path = arm64;
-			sourceTree = "<group>";
-		};
 		3ABE44D21683D1A3A9053FF4 /* macos */ = {
 			isa = PBXGroup;
 			children = (
@@ -265,18 +259,9 @@
 			path = macos;
 			sourceTree = "<group>";
 		};
-		3E60E9E90FC306D4F0F35FDF /* release */ = {
-			isa = PBXGroup;
-			children = (
-				B54784C0F9E4197FF454E3C0 /* libapp.a */,
-			);
-			path = release;
-			sourceTree = "<group>";
-		};
 		60924896DC53876DC5E00FC4 /* Externals */ = {
 			isa = PBXGroup;
 			children = (
-				2FB21E2BD03D75C169D20A5E /* arm64 */,
 			);
 			path = Externals;
 			sourceTree = "<group>";
@@ -375,9 +360,12 @@
 				873BB175A0D9F18545083504 /* cover_thumbnail.rs */,
 				2E226C87AD0606FFF9DDEE11 /* dir_scanner.rs */,
 				661E6D88481643D5928A8853 /* discord_rpc.rs */,
+				E18877699283E92BD538D5A3 /* eink_identity.rs */,
 				A37E99A73D229E08C8B46AEB /* epub_parser.rs */,
+				945F4A791CD17DC6AA58DE35 /* file_reveal.rs */,
 				A7318D4877A991A1DAB79861 /* lib.rs */,
 				A0DE694F3B19C2314840C5B2 /* linux_display.rs */,
+				09AAD9579D394B22836FA014 /* linux_single_instance.rs */,
 				9B22460180952B7C3F11DE9D /* main.rs */,
 				DA9FF95ECB8485429A7B000C /* media_proxy.rs */,
 				AF314D0DE71EED6A946E0616 /* mobi_parser.rs */,
@@ -399,13 +387,6 @@
 			);
 			name = src;
 			path = ../../src;
-			sourceTree = "<group>";
-		};
-		"TEMP_5E3A51B3-0981-4043-843D-EA8A59EBC070" /* x86_64 */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = x86_64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -646,7 +627,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Readest_iOS/Readest_iOS.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 0.12.10;
+				CURRENT_PROJECT_VERSION = 0.12.16;
 				DEVELOPMENT_TEAM = "D3S5M885YQ";
 				EMBEDDED_CONTENT_CONTAINS_SWIFT_CODE = YES;
 				ENABLE_BITCODE = NO;
@@ -745,7 +726,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Readest_iOS/Readest_iOS.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 0.12.10;
+				CURRENT_PROJECT_VERSION = 0.12.16;
 				DEVELOPMENT_TEAM = "D3S5M885YQ";
 				EMBEDDED_CONTENT_CONTAINS_SWIFT_CODE = YES;
 				ENABLE_BITCODE = NO;
