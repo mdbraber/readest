@@ -1,8 +1,7 @@
--- syncconfig_spec.lua
--- Tests for readest_syncconfig.lua's single progress watermark
--- (progress_sig + progress_updated_at_value = "the position we're synced to and
--- when it was authored"). It is advanced on a real local move (push side) and on
--- adopting a server position (pull side), mirroring the web's lastSyncedProgressTs.
+-- Fork: readest_syncconfig.lua's progress watermark (progress_sig +
+-- progress_updated_at_value = "the position we're synced to and when it was
+-- authored"). It advances on a real local move (push side) and on adopting a
+-- server position (pull side), mirroring the app's progressWatermark.
 -- progressUpdatedAt must only advance to "now" on a genuine move so an idle
 -- device cannot clobber a newer position from another device.
 
@@ -47,9 +46,8 @@ end
 
 describe("readest_syncconfig progress watermark", function()
     local SyncConfig
-    -- Timestamps are ISO strings end-to-end (matches the DB + the server's
-    -- new Date(...) acceptance); the helpers are representation-agnostic.
-    local NOW = "2026-06-30T12:00:00.000Z"
+    local NOW = 1782820800000 -- 2026-06-30T12:00:00Z
+    local HOUR = 3600000
 
     before_each(function()
         spec_helper.reset()
@@ -57,23 +55,52 @@ describe("readest_syncconfig progress watermark", function()
         SyncConfig = require("readest_syncconfig")
     end)
 
+    describe("toMs", function()
+        it("parses the server's timestamptz forms and passes numbers through", function()
+            assert.are.equal(NOW, SyncConfig:toMs("2026-06-30T12:00:00Z"))
+            assert.are.equal(NOW, SyncConfig:toMs("2026-06-30T12:00:00.000Z"))
+            assert.are.equal(NOW + 123, SyncConfig:toMs("2026-06-30T12:00:00.123+00:00"))
+            assert.are.equal(NOW, SyncConfig:toMs("2026-06-30T14:00:00+02:00"))
+            assert.are.equal(NOW, SyncConfig:toMs(NOW))
+            assert.are.equal(0, SyncConfig:toMs("1970-01-01T00:00:00Z"))
+            assert.is_nil(SyncConfig:toMs(nil))
+        end)
+    end)
+
     describe("resolveProgressUpdatedAt", function()
-        it("authors 'now' for a brand-new position", function()
+        it("claims nothing (0) for the first position it ever sees", function()
             local drs = {}
-            local v = SyncConfig:resolveProgressUpdatedAt(drs, "p:3", NOW)
-            assert.are.equal(NOW, v)
+            assert.are.equal(0, SyncConfig:resolveProgressUpdatedAt(drs, "p:3", NOW))
             assert.are.equal("p:3", drs.progress_sig)
-            assert.are.equal(NOW, drs.progress_updated_at_value)
+            -- Still unmoved: still no claim.
+            assert.are.equal(0, SyncConfig:resolveProgressUpdatedAt(drs, "p:3", NOW))
+        end)
+
+        it("claims nothing for the seeded open position, then authors a real move", function()
+            local drs = {}
+            assert.is_true(SyncConfig:seedPosition(drs, "p:3"))
+            assert.are.equal(0, SyncConfig:resolveProgressUpdatedAt(drs, "p:3", NOW))
+            assert.are.equal(NOW, SyncConfig:resolveProgressUpdatedAt(drs, "p:4", NOW))
+        end)
+
+        it("does not reseed over an existing watermark", function()
+            local drs = { progress_sig = "p:5", progress_updated_at_value = NOW - HOUR }
+            assert.is_false(SyncConfig:seedPosition(drs, "p:9"))
+            assert.are.equal("p:5", drs.progress_sig)
         end)
 
         it("carries the watermark when the position is unchanged", function()
-            local stored = "2026-06-29T08:00:00.000Z"
-            local drs = { progress_sig = "p:5", progress_updated_at_value = stored }
-            assert.are.equal(stored, SyncConfig:resolveProgressUpdatedAt(drs, "p:5", NOW))
+            local drs = { progress_sig = "p:5", progress_updated_at_value = NOW - HOUR }
+            assert.are.equal(NOW - HOUR, SyncConfig:resolveProgressUpdatedAt(drs, "p:5", NOW))
+        end)
+
+        it("reads an ISO watermark written by an older plugin version", function()
+            local drs = { progress_sig = "p:5", progress_updated_at_value = "2026-06-30T11:00:00.000Z" }
+            assert.are.equal(NOW - HOUR, SyncConfig:resolveProgressUpdatedAt(drs, "p:5", NOW))
         end)
 
         it("authors 'now' on a real move to a new position", function()
-            local drs = { progress_sig = "p:5", progress_updated_at_value = "2026-06-29T08:00:00.000Z" }
+            local drs = { progress_sig = "p:5", progress_updated_at_value = NOW - HOUR }
             assert.are.equal(NOW, SyncConfig:resolveProgressUpdatedAt(drs, "p:6", NOW))
             assert.are.equal("p:6", drs.progress_sig)
         end)
@@ -81,88 +108,77 @@ describe("readest_syncconfig progress watermark", function()
 
     describe("isServerNewer", function()
         it("lets the server win when we have no claim", function()
-            assert.is_true(SyncConfig:isServerNewer(nil, "2026-06-30T10:00:00.000Z"))
+            assert.is_true(SyncConfig:isServerNewer(nil, NOW))
         end)
         it("is true when the server position was authored later", function()
-            assert.is_true(SyncConfig:isServerNewer(
-                "2026-06-30T09:00:00.000Z", "2026-06-30T10:00:00.000Z"))
+            assert.is_true(SyncConfig:isServerNewer(NOW - HOUR, NOW))
         end)
         it("is false when ours is the same or newer", function()
-            assert.is_false(SyncConfig:isServerNewer(
-                "2026-06-30T10:00:00.000Z", "2026-06-30T10:00:00.000Z"))
-            assert.is_false(SyncConfig:isServerNewer(
-                "2026-06-30T11:00:00.000Z", "2026-06-30T10:00:00.000Z"))
+            assert.is_false(SyncConfig:isServerNewer(NOW, NOW))
+            assert.is_false(SyncConfig:isServerNewer(NOW + HOUR, NOW))
         end)
     end)
 
     describe("syncedAuthoredAt", function()
         it("returns the watermark value when it matches the current position", function()
-            local drs = { progress_sig = "p:7", progress_updated_at_value = "T7" }
-            assert.are.equal("T7", SyncConfig:syncedAuthoredAt(drs, "p:7"))
+            local drs = { progress_sig = "p:7", progress_updated_at_value = NOW }
+            assert.are.equal(NOW, SyncConfig:syncedAuthoredAt(drs, "p:7", NOW))
         end)
         it("returns nil when the watermark is for a different position", function()
-            local drs = { progress_sig = "p:7", progress_updated_at_value = "T7" }
-            assert.is_nil(SyncConfig:syncedAuthoredAt(drs, "p:8"))
+            local drs = { progress_sig = "p:7", progress_updated_at_value = NOW }
+            assert.is_nil(SyncConfig:syncedAuthoredAt(drs, "p:8", NOW))
+        end)
+        it("returns nil for a seeded position nobody authored here", function()
+            local drs = {}
+            SyncConfig:seedPosition(drs, "p:7")
+            assert.is_nil(SyncConfig:syncedAuthoredAt(drs, "p:7", NOW))
         end)
     end)
 
-    -- End-to-end behaviour expressed through the pure helpers + a doc-local drs
-    -- table, simulating the pull→push sequence the ReaderUI drives.
     describe("scenarios", function()
         it("an unmoved device inherits the server's authored-at (no clobber)", function()
-            -- Open at page 1; pull sees the server also at page 1 @ T0. We have no
-            -- prior watermark, so the server wins the decision, we're already at its
-            -- position (no navigation), and we adopt its authored-at.
+            -- Open at page 1 with no prior watermark: the server (page 1 @ T0)
+            -- wins the decision, we're already there, so we adopt its time.
             local drs = {}
-            local server_sig, server_prog = "p:1", "2026-06-30T08:00:00.000Z"
-            local my_prog = SyncConfig:syncedAuthoredAt(drs, "p:1")
-            assert.is_true(SyncConfig:isServerNewer(my_prog, server_prog))
-            SyncConfig:setSyncedPosition(drs, server_sig, server_prog) -- adopt (already there)
-            -- Another device now advances to page 10; we never move, then push on close.
-            -- The push reports the inherited T0, NOT now → server keeps page 10.
-            assert.are.equal(server_prog, SyncConfig:resolveProgressUpdatedAt(drs, "p:1", NOW))
+            local t0 = NOW - 4 * HOUR
+            assert.is_true(SyncConfig:isServerNewer(SyncConfig:syncedAuthoredAt(drs, "p:1", NOW), t0))
+            SyncConfig:setSyncedPosition(drs, "p:1", t0, NOW)
+            -- Hours later we still haven't moved and push on close: T0, not now.
+            assert.are.equal(t0, SyncConfig:resolveProgressUpdatedAt(drs, "p:1", NOW + 2 * HOUR))
         end)
 
         it("after adopting a newer server position, a later push inherits its time", function()
-            -- We sit at page 1 (authored T1). Pull sees server page 10 @ T10.
-            local drs = { progress_sig = "p:1", progress_updated_at_value = "2026-06-30T01:00:00.000Z" }
-            local server_sig, server_prog = "p:10", "2026-06-30T10:00:00.000Z"
+            local drs = { progress_sig = "p:1", progress_updated_at_value = NOW - 10 * HOUR }
+            local server_prog = NOW - HOUR
             assert.is_true(SyncConfig:isServerNewer(
-                SyncConfig:syncedAuthoredAt(drs, "p:1"), server_prog))
-            SyncConfig:setSyncedPosition(drs, server_sig, server_prog) -- navigated to p:10
-            -- Push at the adopted position carries the server's authored-at.
-            assert.are.equal(server_prog, SyncConfig:resolveProgressUpdatedAt(drs, "p:10", NOW))
+                SyncConfig:syncedAuthoredAt(drs, "p:1", NOW), server_prog))
+            SyncConfig:setSyncedPosition(drs, "p:10", server_prog, NOW)
+            assert.are.equal(server_prog, SyncConfig:resolveProgressUpdatedAt(drs, "p:10", NOW + HOUR))
             -- A genuine move past it authors 'now'.
-            assert.are.equal(NOW, SyncConfig:resolveProgressUpdatedAt(drs, "p:11", NOW))
+            assert.are.equal(NOW + HOUR, SyncConfig:resolveProgressUpdatedAt(drs, "p:11", NOW + HOUR))
+        end)
+
+        it("keeps the adopted time where the view settles inside the window", function()
+            -- Crengine reports the page-top xpointer, not the one we jumped to.
+            local drs = {}
+            local server_prog = NOW - HOUR
+            SyncConfig:setSyncedPosition(drs, "x:/body/p[3]/text().5", server_prog, NOW)
+            assert.are.equal(server_prog,
+                SyncConfig:resolveProgressUpdatedAt(drs, "x:/body/p[3]/text().0", NOW + 2000))
+            -- The window is spent: the next move is ours.
+            assert.are.equal(NOW + 9000,
+                SyncConfig:resolveProgressUpdatedAt(drs, "x:/body/p[4]/text().0", NOW + 9000))
+        end)
+
+        it("authors 'now' for a move after the adoption window", function()
+            local drs = {}
+            SyncConfig:setSyncedPosition(drs, "p:10", NOW - HOUR, NOW)
+            assert.are.equal(NOW + 60000, SyncConfig:resolveProgressUpdatedAt(drs, "p:11", NOW + 60000))
         end)
 
         it("does not re-adopt the server position once synced (no churn)", function()
-            -- Synced to page 10 @ T10; the server row was merely touched (updated_at
-            -- bumped) but progress_updated_at is unchanged. We must not re-adopt.
-            local drs = { progress_sig = "p:10", progress_updated_at_value = "2026-06-30T10:00:00.000Z" }
-            local my_prog = SyncConfig:syncedAuthoredAt(drs, "p:10")
-            assert.is_false(SyncConfig:isServerNewer(my_prog, "2026-06-30T10:00:00.000Z"))
-        end)
-
-        it("a resume-pull that started first wins over a concurrent local move", function()
-            -- Resume at page 1 (no prior watermark). The pull starts and snapshots
-            -- the local state: start_sig=p:1, start_prog=nil. The server holds a
-            -- newer page 50 @ T10 (authored on another device).
-            local drs = {}
-            local start_sig = "p:1"
-            local start_prog = SyncConfig:syncedAuthoredAt(drs, start_sig) -- nil
-            local server_prog = "2026-06-30T10:00:00.000Z"
-
-            -- While the pull is in flight, the user turns a page; auto_sync's push
-            -- advances the watermark to p:2 authored 'now' (newer than the server).
-            SyncConfig:resolveProgressUpdatedAt(drs, "p:2", NOW)
-
-            -- Deciding from the LIVE watermark would now flip to "local is newer"
-            -- and drop the pull...
-            assert.is_false(SyncConfig:isServerNewer(
-                SyncConfig:syncedAuthoredAt(drs, "p:2"), server_prog))
-            -- ...but the frozen request-start snapshot still lets the server win.
-            assert.is_true(SyncConfig:isServerNewer(start_prog, server_prog))
+            local drs = { progress_sig = "p:10", progress_updated_at_value = NOW }
+            assert.is_false(SyncConfig:isServerNewer(SyncConfig:syncedAuthoredAt(drs, "p:10", NOW), NOW))
         end)
     end)
 end)

@@ -2,6 +2,8 @@ import { DOUBLE_CLICK_INTERVAL_THRESHOLD_MS, LONG_HOLD_THRESHOLD } from '@/servi
 import { eventDispatcher } from '@/utils/event';
 import { findGlossWord } from '@/app/reader/utils/wordlensRuby';
 import { TURN_GESTURE_LEFT_INSET_ATTRIBUTE } from './brightnessGesture';
+import { hasScrollRoomY } from './wheelGesture';
+import { toParentViewportPoint } from './annotatorUtil';
 import {
   createTurnGestureIntent,
   NATIVE_CAPTURED_TURN_ATTRIBUTE,
@@ -402,11 +404,33 @@ export const handleMouseup = (bookKey: string, event: MouseEvent) => {
   );
 };
 
+const lastWheelScrollTop = new WeakMap<Element, number>();
+
+// Whether this tick scrolls the page natively: the fixed-layout host scrolls a
+// fit-width or zoomed page within itself. Chromium scrolls a passive wheel
+// before dispatching it, so the host may show this tick's scroll already — a
+// page that moved since the previous tick counts as still scrolling, too, and
+// so does the first tick on a page that can scroll at all.
+const isFixedLayoutScrollingY = (event: WheelEvent) => {
+  const doc = event.currentTarget as Document | null;
+  const root = doc?.defaultView?.frameElement?.getRootNode();
+  const host = root && 'host' in root ? (root.host as HTMLElement) : null;
+  if (host?.localName !== 'foliate-fxl') return false;
+  const last = lastWheelScrollTop.get(host);
+  lastWheelScrollTop.set(host, host.scrollTop);
+  const moved =
+    last === undefined
+      ? host.scrollHeight - host.clientHeight > 1
+      : Math.abs(host.scrollTop - last) > 1;
+  return hasScrollRoomY(host, event.deltaY) || moved;
+};
+
 export const handleWheel = (bookKey: string, event: WheelEvent) => {
   window.postMessage(
     {
       type: 'iframe-wheel',
       bookKey,
+      nativeScrollY: isFixedLayoutScrollingY(event),
       deltaMode: event.deltaMode,
       deltaX: event.deltaX,
       deltaY: event.deltaY,
@@ -427,21 +451,99 @@ export const handleWheel = (bookKey: string, event: WheelEvent) => {
 // gallery / table zoom viewers consume.
 type MediaTarget = { elementType: 'image'; src: string } | { elementType: 'table'; html: string };
 
+// How many pages an element's box covers. foliate publishes the page's content
+// box on the root element; fixed-layout pages have none, so this is NaN there.
+const pagesCovered = (element: Element) => {
+  const style = element.ownerDocument.documentElement?.style;
+  const pageArea =
+    parseFloat(style?.getPropertyValue('--available-width') ?? '') *
+    parseFloat(style?.getPropertyValue('--available-height') ?? '');
+  const { width, height } = element.getBoundingClientRect();
+  return (width * height) / pageArea;
+};
+
 const detectMediaTarget = (target: HTMLElement | null): MediaTarget | null => {
   if (!target) return null;
   if (target.localName === 'img') {
     return { elementType: 'image', src: (target as HTMLImageElement).src };
   }
-  const svgImage = target.closest('svg')?.querySelector('image');
+  // The <image> under the pointer, else the one an SVG page wraps.
+  const svgImage = target.closest('image') ?? target.closest('svg')?.querySelector('image');
   if (svgImage) {
     const href =
       svgImage.getAttribute('href') ||
       svgImage.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
-    if (href) return { elementType: 'image', src: href };
+    if (href) return { elementType: 'image', src: new URL(href, svgImage.baseURI).href };
   }
   const table = target.localName === 'table' ? target : target.closest('table');
-  if (table) return { elementType: 'table', html: (table as HTMLElement).outerHTML };
+  // A link inside a table is followed; the table zooms from anywhere else
+  // (#6856). A table running past two pages lays out the text itself (some
+  // annotated classics set a whole chapter in one), so it is not media.
+  if (table && !table.contains(target.closest('a')) && !(pagesCovered(table) >= 2)) {
+    return { elementType: 'table', html: (table as HTMLElement).outerHTML };
+  }
   return null;
+};
+
+// A PDF page document: foliate-js records where the page paints its images.
+type PDFPageDocument = Document & {
+  getImageAt?: (x: number, y: number) => (() => Promise<Blob>) | null;
+};
+
+// The image a right-click or long press lands on, as a loader for its file. A
+// PDF page is a canvas under its text layer, so foliate-js finds its images by
+// position and renders the one asked for on demand.
+export const getContextMenuImage = (
+  event: Pick<MouseEvent, 'target' | 'clientX' | 'clientY'>,
+): (() => Promise<Blob>) | null => {
+  const target = event.target as HTMLElement;
+  const media = detectMediaTarget(target);
+  if (media?.elementType === 'image') return () => fetch(media.src).then((res) => res.blob());
+  const doc = target.ownerDocument as PDFPageDocument;
+  return doc.getImageAt?.(event.clientX, event.clientY) ?? null;
+};
+
+// A full-bleed cover or full-page illustration spans the page-turn zones, so
+// tapping it has to stay a page turn (#6424). Half a page separates such pages
+// from inline figures.
+const fillsPage = (target: HTMLElement) => {
+  const element = target.closest('img, svg, table');
+  return !!element && pagesCovered(element) >= 0.5;
+};
+
+// An XHTML section keeps `epub:type` namespaced, an HTML one as a plain attribute.
+const linkTypeSelector = (types: string[]) =>
+  types
+    .flatMap((type) => [
+      `a[href][*|type~="${type}"]`,
+      `a[href][epub\\:type~="${type}"]`,
+      `a[href][role~="doc-${type}"]`,
+    ])
+    .join(', ');
+const noteRefSelector = `${linkTypeSelector(['noteref', 'biblioref', 'glossref'])}, a[href].footnote, a[href].footnote-link`;
+const backlinkSelector = linkTypeSelector(['backlink']);
+
+const isSuper = (el: Element | null) =>
+  !!el &&
+  (el.matches('sup') ||
+    /^(super|top|text-top)$|^\d/.test(
+      el.ownerDocument.defaultView?.getComputedStyle(el).verticalAlign ?? '',
+    ));
+
+// Whether the footnote popup opens for the link holding the element. Its image
+// is then a marker, like the 「註」 glyph some annotated classics put on every
+// note. Mirrors foliate's `isFootnoteReference` (a note reference, or any link
+// but a backlink set as superscript) plus the classes FootnotePopup follows.
+const opensNote = (element: HTMLElement | null) => {
+  const a = element?.closest('a[href]');
+  if (!a) return false;
+  if (a.matches(noteRefSelector)) return true;
+  return (
+    !a.matches(backlinkSelector) &&
+    (isSuper(a) ||
+      (a.children.length === 1 && isSuper(a.firstElementChild)) ||
+      isSuper(a.parentElement))
+  );
 };
 
 export const handleClick = (
@@ -467,6 +569,10 @@ export const handleClick = (
       window.postMessage({ type: 'iframe-open-media', bookKey, ...comicPage }, '*');
       return;
     }
+    // In scroll mode several sections are on screen, each in its own iframe;
+    // the window point tells the reader which one was double-clicked (#6583).
+    const doc = (event.target as Node).ownerDocument!;
+    const windowPoint = toParentViewportPoint(doc, event.clientX, event.clientY);
     window.postMessage(
       {
         type: 'iframe-double-click',
@@ -475,6 +581,8 @@ export const handleClick = (
         screenY: event.screenY,
         clientX: event.clientX,
         clientY: event.clientY,
+        windowX: windowPoint.x,
+        windowY: windowPoint.y,
         offsetX: event.offsetX,
         offsetY: event.offsetY,
         ...getKeyStatus(event),
@@ -507,9 +615,15 @@ export const handleClick = (
     // In reflowable books a single tap on an image/table opens the media
     // viewer. A media element wrapped in a plain link (e.g. a figure linking to
     // its full-resolution image) should still zoom rather than follow the link
-    // (#4757). Footnotes are excluded so footnote links keep their
-    // popup/navigation behavior.
-    const media = !isFixedLayout && !footnote ? detectMediaTarget(element) : null;
+    // (#4757). Footnotes and note references are excluded so they keep their
+    // popup/navigation behavior. Fixed-layout pages (comics/manga) keep
+    // tap-to-turn, so their media rides along on the single click like media
+    // filling a reflowable page, and a linked image there stays a link.
+    const media =
+      !footnote && !opensNote(element) && !(isFixedLayout && element?.closest('a'))
+        ? detectMediaTarget(element)
+        : null;
+    const pageMedia = media && element && (isFixedLayout || fillsPage(element)) ? media : null;
     if (
       !media &&
       element?.closest('sup, a, audio, video') &&
@@ -555,10 +669,10 @@ export const handleClick = (
 
     // In reflowable books a single tap on an image/table opens the image gallery
     // / table zoom (#4584) — it is the only gesture that does, since long-press
-    // fired mid-scroll and was removed (#5069). Fixed-layout books
-    // (PDF/comics/manga) keep tap-to-turn, since there the tap is the page-turn
-    // gesture (media is null there).
-    if (media) {
+    // fired mid-scroll and was removed (#5069). Media filling the page, and any
+    // media in a fixed-layout book, rides along on the single click instead, so
+    // the tap zone picks between turning the page and opening the viewer.
+    if (media && !pageMedia) {
       window.postMessage({ type: 'iframe-open-media', bookKey, ...media }, '*');
       return;
     }
@@ -573,7 +687,9 @@ export const handleClick = (
         clientY: event.clientY,
         offsetX: event.offsetX,
         offsetY: event.offsetY,
+        ...getWindowPoint(event),
         ...getKeyStatus(event),
+        ...(pageMedia && { media: pageMedia }),
       },
       '*',
     );

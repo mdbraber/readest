@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ProgressBar from '@/app/reader/components/ProgressBar';
 import { DEFAULT_VIEW_CONFIG } from '@/services/constants';
+import { clearChapterScreens, recordChapterScreens } from '@/utils/chapterScreens';
 import type { BookProgress, ViewSettings } from '@/types/book';
 import type { TOCItem } from '@/libs/document';
 
@@ -16,7 +17,11 @@ let currentViewSettings: ViewSettings;
 let currentProgress: BookProgress | null;
 let currentBookData: {
   isFixedLayout: boolean;
-  bookDoc?: { metadata?: Record<string, unknown>; toc?: TOCItem[] };
+  bookDoc?: {
+    metadata?: Record<string, unknown>;
+    toc?: TOCItem[];
+    sections?: { location?: { current: number; next: number; total: number }; size?: number }[];
+  };
 } | null;
 let currentRenderer: { page: number; pages: number };
 let currentSectionFractions: number[] = [];
@@ -24,10 +29,7 @@ let currentTocHrefIndex: Record<string, number> = {};
 
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (s: string, values?: Record<string, unknown>) =>
-    s
-      .replace('{{count}}', String(values?.['count'] ?? '{{count}}'))
-      .replace('{{number}}', String(values?.['number'] ?? '{{number}}'))
-      .replace('{{time}}', String(values?.['time'] ?? '{{time}}')),
+    s.replace(/{{(\w+)}}/g, (match, name) => String(values?.[name] ?? match)),
 }));
 
 let currentAppService = { isMobile: false, hasSafeAreaInset: false };
@@ -78,8 +80,12 @@ vi.mock('@/utils/event', () => ({
   eventDispatcher: { dispatchSync: () => false },
 }));
 
+let statusInfoProps: Record<string, unknown> | null = null;
 vi.mock('@/app/reader/components/StatusInfo.tsx', () => ({
-  default: () => null,
+  default: (props: Record<string, unknown>) => {
+    statusInfoProps = props;
+    return null;
+  },
 }));
 
 const baseSettings: ViewSettings = {
@@ -98,6 +104,7 @@ const renderProgressBar = () =>
 
 afterEach(() => {
   cleanup();
+  clearChapterScreens('book-1');
 });
 
 beforeEach(() => {
@@ -150,6 +157,164 @@ describe('ProgressBar — fixed-layout remaining pages', () => {
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
       'pages left in chapter',
     );
+  });
+});
+
+describe('ProgressBar — percent readout', () => {
+  // A location pair of 2/5 reads 60%; the continuous fraction says 45%.
+  const setupPercent = (isFixedLayout: boolean) => {
+    currentViewSettings = {
+      ...baseSettings,
+      progressStyle: 'percentage',
+      showProgressInfo: true,
+    } as ViewSettings;
+    currentProgress = { ...makeProgress(2, 5), fraction: 0.45 } as BookProgress;
+    currentBookData = { isFixedLayout };
+  };
+
+  it('reads the continuous fraction for reflowable books', () => {
+    setupPercent(false);
+    const { container } = renderProgressBar();
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('45%');
+  });
+
+  it('keeps the page-count percent for fixed-layout books (fraction is byte-weighted)', () => {
+    setupPercent(true);
+    const { container } = renderProgressBar();
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('60%');
+  });
+});
+
+describe('ProgressBar — calibrated page pair', () => {
+  const setupFraction = (opts?: {
+    fraction?: number;
+    sections?: { size?: number }[];
+    scrolled?: boolean;
+    stablePageNumbers?: boolean;
+  }) => {
+    currentViewSettings = {
+      ...baseSettings,
+      progressStyle: 'fraction',
+      showProgressInfo: true,
+      scrolled: opts?.scrolled ?? false,
+      stablePageNumbers: opts?.stablePageNumbers ?? false,
+    } as ViewSettings;
+    currentProgress = { ...makeProgress(2, 5), fraction: opts?.fraction } as BookProgress;
+    currentBookData = {
+      isFixedLayout: false,
+      bookDoc: opts?.sections ? { sections: opts.sections } : { metadata: {} },
+    };
+  };
+
+  it('keeps the stable byte-grid pair by default', () => {
+    setupFraction({
+      sections: [{ size: 1500 }, { size: 1500 }, { size: 15000 }],
+      stablePageNumbers: DEFAULT_VIEW_CONFIG.stablePageNumbers,
+    });
+    recordChapterScreens('book-1', 2, 10);
+    currentRenderer = { page: 3, pages: 10 };
+
+    const { container } = renderProgressBar();
+
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('3 / 5');
+  });
+
+  it('advances exactly one page per turn once chapters are measured', () => {
+    // Chapter 2 measures 10 spreads over 15000 bytes -> 1500 bytes/screen, so
+    // the two 1500-byte chapters before it count one page each: 2 + page 3.
+    setupFraction({ sections: [{ size: 1500 }, { size: 1500 }, { size: 15000 }] });
+    recordChapterScreens('book-1', 2, 10);
+    currentRenderer = { page: 3, pages: 10 };
+
+    const { container } = renderProgressBar();
+
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('6 / 12');
+  });
+
+  it('opens on the byte-grid estimate before any chapter is measured', () => {
+    // 7000 bytes at 1500 bytes/screen -> 4.67 total; base 2 + page 1.
+    setupFraction({ sections: [{ size: 1000 }, { size: 2000 }, { size: 4000 }] });
+    currentRenderer = { page: 1, pages: 3 };
+
+    const { container } = renderProgressBar();
+
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('4 / 5');
+  });
+
+  it('keeps chunked chapters smooth via the byte-domain fraction', () => {
+    setupFraction({
+      fraction: 0.6,
+      sections: [{ size: 1000 }, { size: 2000 }, { size: 1500000 }],
+    });
+    currentSectionFractions = [0, 0.25, 0.5, 0.7, 0.9, 1];
+    // Chunk-local renderer coordinates (page 9 of chunk pages 12) are ignored.
+    currentRenderer = { page: 9, pages: 12 };
+
+    const { container } = renderProgressBar();
+
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('503 / 1002');
+  });
+
+  it('falls back to the book-level pair in scrolled mode', () => {
+    setupFraction({ scrolled: true });
+    currentRenderer = { page: 1, pages: 4 };
+
+    const { container } = renderProgressBar();
+
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('3 / 5');
+  });
+
+  it('keeps real page pairs for fixed-layout books', () => {
+    setupFraction();
+    currentBookData = { isFixedLayout: true, bookDoc: { metadata: {} } };
+
+    const { container } = renderProgressBar();
+
+    expect(container.querySelector('.progress-info-label')?.textContent).toBe('3 / 5');
+  });
+});
+
+describe('ProgressBar — remaining time and pages together', () => {
+  it.each([
+    ['in book', true],
+    ['in chapter', false],
+  ])('shows one combined sentence %s', (scope, isFixedLayout) => {
+    currentViewSettings = {
+      ...baseSettings,
+      showRemainingPages: true,
+      showRemainingTime: true,
+    } as ViewSettings;
+    currentProgress = makeProgress(2, 5);
+    currentBookData = { isFixedLayout };
+    currentRenderer = { page: 1, pages: 4 };
+
+    const { container } = renderProgressBar();
+
+    const text = container.querySelector('.remaining-info')?.textContent ?? '';
+    expect(text).toMatch(new RegExp(`and 3 pages left ${scope}$`));
+    expect(text.match(/left/g)).toHaveLength(1);
+  });
+});
+
+describe('ProgressBar — localized numerals', () => {
+  afterEach(() => localStorage.removeItem('i18nextLng'));
+
+  it('writes the remaining time in Chinese numerals in vertical Chinese layouts', () => {
+    localStorage.setItem('i18nextLng', 'zh-CN');
+    currentViewSettings = {
+      ...baseSettings,
+      vertical: true,
+      showRemainingTime: true,
+      showRemainingPages: false,
+    } as ViewSettings;
+    currentProgress = makeProgress(2, 5);
+    currentBookData = { isFixedLayout: true };
+
+    const { container } = renderProgressBar();
+
+    const label = container.querySelector('.progressinfo')?.getAttribute('aria-label') ?? '';
+    expect(label).toMatch(/[〇一二三四五六七八九十百]+m left in book/);
+    expect(label).not.toMatch(/\d+m left/);
   });
 });
 
@@ -521,7 +686,7 @@ describe('ProgressBar — contrast against the page (#4901)', () => {
 
 describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
   const setup = (page: number, href: string) => {
-    currentViewSettings = { ...baseSettings, showRemainingTime: true, showRemainingPages: true };
+    currentViewSettings = { ...baseSettings, showRemainingTime: true, showRemainingPages: false };
     currentProgress = {
       ...makeProgress(page, 98),
       sectionHref: href,
@@ -534,6 +699,7 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     currentBookData = {
       isFixedLayout: false,
       bookDoc: {
+        sections: [{ location: { current: 0, next: 98, total: 98 } }],
         toc: [0, 32, 64].map((start, i) => ({
           id: i,
           index: 0,
@@ -549,7 +715,7 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     setup(30, 'body.xhtml#chapter1');
     const { container } = renderProgressBar();
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '2 min left in chapter',
+      '2m left in chapter',
     );
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
       '1 pages left in chapter',
@@ -560,7 +726,7 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     setup(32, 'body.xhtml#chapter2');
     const { container, rerender } = renderProgressBar();
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '32 min left in chapter',
+      '32m left in chapter',
     );
     setup(30, 'body.xhtml#chapter1');
     rerender(
@@ -572,11 +738,11 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
       />,
     );
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '2 min left in chapter',
+      '2m left in chapter',
     );
   });
 
-  it('does not inflate remaining screen pages when rounded location spans shrink', () => {
+  it('does not move remaining screen pages when only the rounded location changes', () => {
     setup(1, 'body.xhtml#chapter1');
     currentRenderer = { page: 1, pages: 65 };
     currentProgress!.pageinfo.next = 3;
@@ -588,18 +754,26 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
       gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
     };
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '21 pages left in chapter',
+      '20 pages left in chapter',
     );
     currentProgress!.pageinfo = { current: 3, next: 4, total: 98 };
-    currentRenderer.page = 2;
     rerender(<ProgressBar {...props} />);
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
       '20 pages left in chapter',
     );
-    currentProgress!.pageinfo = { current: 30, next: 30, total: 98 };
+    currentRenderer.page = 2;
     rerender(<ProgressBar {...props} />);
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '2 pages left in chapter',
+      '19 pages left in chapter',
+    );
+  });
+
+  it('switches to hours and minutes at an hour or more', () => {
+    setup(30, 'body.xhtml#chapter1');
+    medianPageDurationSecs = 2700;
+    const { container } = renderProgressBar();
+    expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
+      '1h 30m left in chapter',
     );
   });
 
@@ -607,7 +781,7 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     setup(96, 'body.xhtml#chapter3');
     const { container } = renderProgressBar();
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '2 min left in chapter',
+      '2m left in chapter',
     );
   });
 
@@ -619,7 +793,7 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     ];
     const { container } = renderProgressBar();
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '2 min left in chapter',
+      '2m left in chapter',
     );
   });
 
@@ -630,7 +804,7 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     medianPageDurationSecs = null;
     const { container } = renderProgressBar();
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '10 min left in chapter',
+      '10m left in chapter',
     );
   });
 
@@ -639,7 +813,134 @@ describe('ProgressBar — TOC chapter remaining time (#6284)', () => {
     currentRenderer = { page: 26, pages: 86 };
     const { container } = renderProgressBar();
     expect(container.querySelector('.progressinfo')?.getAttribute('aria-label')).toContain(
-      '2 min left in chapter',
+      '2m left in chapter',
     );
+  });
+});
+
+describe('ProgressBar — rounded screen corners', () => {
+  const renderWithCorners = (left: number, right: number) =>
+    render(
+      <ProgressBar
+        bookKey='book-1'
+        horizontalGap={5}
+        contentInsets={{ top: 0, right: 16, bottom: 0, left: 16 }}
+        gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+        cornerRadii={{ left, right }}
+      />,
+    );
+  const footerStyle = (container: HTMLElement) =>
+    (container.querySelector<HTMLElement>('.progressinfo') as HTMLElement).style;
+
+  it('pulls the footer ends clear of the corner arc when the bottom margin is small', () => {
+    currentViewSettings = { ...baseSettings, marginBottomPx: 16, headerFooterFontSize: 12 };
+    const style = footerStyle(renderWithCorners(45, 45).container);
+    expect(style.paddingInlineStart).toBe('max(calc(2.5% + 8px), 35.7px)');
+    expect(style.paddingInlineEnd).toBe('max(calc(2.5% + 8px), 35.7px)');
+  });
+
+  it('keeps the regular padding when the text sits above the corner arc', () => {
+    // Text bottom = 104 / 2 - 12 / 2 = 46px, above the 45px corner.
+    currentViewSettings = { ...baseSettings, marginBottomPx: 104, headerFooterFontSize: 12 };
+    const style = renderWithCorners(45, 45)
+      .container.querySelector<HTMLElement>('.progressinfo')
+      ?.getAttribute('style');
+    expect(style).not.toContain('max(');
+  });
+
+  it('only clears the side that meets a rounded corner', () => {
+    // Left of two side-by-side books: its right edge sits mid-screen.
+    currentViewSettings = { ...baseSettings, marginBottomPx: 16, headerFooterFontSize: 12 };
+    const style = footerStyle(renderWithCorners(45, 0).container);
+    expect(style.paddingInlineStart).toBe('max(calc(2.5% + 8px), 35.7px)');
+    expect(style.paddingInlineEnd).toBe('calc(2.5% + 8px)');
+  });
+});
+
+describe('ProgressBar — pages left on every page turn (#6442)', () => {
+  it('decrements by one on every screen when a screen holds less than one location', () => {
+    currentViewSettings = { ...baseSettings, showRemainingPages: true };
+    currentSectionFractions = [0, 1];
+    currentBookData = {
+      isFixedLayout: false,
+      bookDoc: {
+        sections: [{ location: { current: 0, next: 10, total: 10 } }],
+        toc: [
+          {
+            id: 0,
+            index: 0,
+            href: 'body.xhtml',
+            label: 'Chapter 1',
+            location: { current: 0, next: 10, total: 10 },
+          },
+        ],
+      },
+    };
+    const labels: string[] = [];
+    const { container, rerender } = renderProgressBar();
+    for (let page = 1; page <= 6; page++) {
+      // 16 screens over 10 locations: foliate floors the location, so it
+      // stays put across some page turns.
+      const location = Math.floor((page * 10) / 16);
+      currentProgress = {
+        ...makeProgress(location, 10),
+        sectionHref: 'body.xhtml',
+        section: { current: 0, total: 1 },
+        pageinfo: { current: location, next: location, total: 10 },
+      };
+      currentRenderer = { page, pages: 16 };
+      rerender(
+        <ProgressBar
+          bookKey='book-1'
+          horizontalGap={0}
+          contentInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+          gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }}
+        />,
+      );
+      labels.push(container.querySelector('.progressinfo')?.getAttribute('aria-label') ?? '');
+    }
+    expect(labels.map((l) => l.match(/(\d+) pages left in chapter/)?.[1])).toEqual([
+      '15',
+      '14',
+      '13',
+      '12',
+      '11',
+      '10',
+    ]);
+  });
+});
+
+// #6794: a custom header/footer text color reached every footer item except the
+// battery percentage, which kept the theme's text color.
+describe('ProgressBar — battery percentage follows a custom footer color (#6794)', () => {
+  const settings = (overrides: Partial<ViewSettings>) => {
+    currentViewSettings = {
+      ...baseSettings,
+      showCurrentBatteryStatus: true,
+      showBatteryPercentage: true,
+      ...overrides,
+    } as ViewSettings;
+  };
+
+  beforeEach(() => {
+    statusInfoProps = null;
+  });
+
+  it('lets the battery percentage inherit a custom footer text color', () => {
+    settings({ isEink: false, headerFooterTextColor: '#806000' });
+    renderProgressBar();
+    expect(statusInfoProps?.['inheritTextColor']).toBe(true);
+  });
+
+  it('keeps the themed percentage when no custom color is set', () => {
+    settings({ isEink: false, headerFooterTextColor: '' });
+    renderProgressBar();
+    expect(statusInfoProps?.['inheritTextColor']).toBe(false);
+  });
+
+  it('keeps the eink percentage treatment even with a custom color', () => {
+    settings({ isEink: true, headerFooterTextColor: '#806000' });
+    renderProgressBar();
+    expect(statusInfoProps?.['inheritTextColor']).toBe(false);
   });
 });

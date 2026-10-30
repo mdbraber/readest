@@ -19,8 +19,7 @@ import { tauriDownload } from '@/utils/transfer';
 import { installPackage, verifyUpdateSignature, installNightlyUpdate } from '@/utils/bridge';
 import { join } from '@tauri-apps/api/path';
 import { getLocale } from '@/utils/misc';
-import { setLastShownReleaseNotesVersion } from '@/helpers/updater';
-import { getAndroidUpdatePlatform } from '@/helpers/androidUpdatePlatform';
+import { getAndroidPlatformKey, setLastShownReleaseNotesVersion } from '@/helpers/updater';
 import type { ResolvedNightlyUpdate } from '@/helpers/updater';
 import {
   READEST_UPDATER_FILE,
@@ -135,14 +134,11 @@ export const UpdaterContent = ({
       const response = await fetch(READEST_UPDATER_FILE);
       const data = await response.json();
       if (semver.gt(data.version, currentVersion)) {
-        const platform = getAndroidUpdatePlatform(osArch(), data.platforms);
-        const downloadUrl = platform ? (data.platforms[platform.key]?.url as string) : '';
-        if (!downloadUrl || !platform) {
-          console.warn('No compatible Android update asset was found');
-          return;
-        }
+        const platformKey = getAndroidPlatformKey(osArch());
+        const arch = platformKey.replace('android-', '');
+        const downloadUrl = data.platforms[platformKey]?.url as string;
         const apkFilePath = await appService.resolveFilePath(
-          `Readest_${data.version}_${platform.assetArch}.apk`,
+          `Readest_${data.version}_${arch}.apk`,
           'Cache',
         );
         setUpdate({

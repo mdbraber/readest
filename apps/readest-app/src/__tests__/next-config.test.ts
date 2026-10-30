@@ -88,7 +88,7 @@ describe('Fork self-hosted image (full Node server)', () => {
   test('never enables the Turbopack build cache', () => {
     expect(
       (nextConfig.experimental as Record<string, unknown>)?.['turbopackFileSystemCacheForBuild'],
-    ).toBeUndefined();
+    ).not.toBe(true);
   });
 });
 

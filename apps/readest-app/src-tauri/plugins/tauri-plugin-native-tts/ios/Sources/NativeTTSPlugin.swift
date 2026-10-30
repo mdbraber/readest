@@ -2,6 +2,7 @@ import AVFoundation
 import MediaPlayer
 import Tauri
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 import os
 
@@ -76,6 +77,85 @@ struct PlayoutControlArgs: Decodable {
   let rate: Double?
   let path: String?
   let positionMs: Double?
+  // Byte window [start, end) of `path` to play as the whole track, and its
+  // MIME type: a stored audio entry inside the book's zip.
+  let start: UInt64?
+  let end: UInt64?
+  let contentType: String?
+}
+
+// Serves bytes [start, end) of a local file to AVPlayer as if they were the
+// whole file: a stored audio entry inside the book's zip. AVPlayer takes no
+// byte window, so the asset gets a private URL scheme and this delegate
+// answers its reads from the file, which streams and seeks like a file URL
+// without copying the entry out first.
+final class FileWindowLoader: NSObject, AVAssetResourceLoaderDelegate {
+  static let scheme = "readest-file-window"
+  // One read per queue turn, so a cancelled request (a seek) stops within a
+  // chunk instead of after everything it asked for.
+  private static let chunkSize = 256 * 1024
+
+  let queue = DispatchQueue(label: "com.bilingify.readest.tts.file-window")
+  private let handle: FileHandle
+  private let start: UInt64
+  private let length: Int64
+  private let contentType: String
+
+  init?(path: String, start: UInt64, end: UInt64, mimeType: String) {
+    guard end > start, let type = UTType(mimeType: mimeType),
+      let handle = FileHandle(forReadingAtPath: path)
+    else { return nil }
+    self.handle = handle
+    self.start = start
+    self.length = Int64(end - start)
+    self.contentType = type.identifier
+  }
+
+  deinit {
+    try? handle.close()
+  }
+
+  func resourceLoader(
+    _ resourceLoader: AVAssetResourceLoader,
+    shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+  ) -> Bool {
+    if let info = loadingRequest.contentInformationRequest {
+      info.contentType = contentType
+      info.contentLength = length
+      info.isByteRangeAccessSupported = true
+    }
+    if loadingRequest.dataRequest == nil {
+      loadingRequest.finishLoading()
+    } else {
+      serve(loadingRequest)
+    }
+    return true
+  }
+
+  private func serve(_ request: AVAssetResourceLoadingRequest) {
+    guard !request.isCancelled, !request.isFinished, let data = request.dataRequest else { return }
+    let end =
+      data.requestsAllDataToEndOfResource
+      ? length : min(length, data.requestedOffset + Int64(data.requestedLength))
+    let offset = data.currentOffset
+    guard offset < end else {
+      request.finishLoading()
+      return
+    }
+    do {
+      try handle.seek(toOffset: start + UInt64(offset))
+      let count = Int(min(Int64(Self.chunkSize), end - offset))
+      guard let bytes = try handle.read(upToCount: count), !bytes.isEmpty else {
+        request.finishLoading(with: CocoaError(.fileReadUnknown))
+        return
+      }
+      data.respond(with: bytes)
+    } catch {
+      request.finishLoading(with: error)
+      return
+    }
+    queue.async { [weak self] in self?.serve(request) }
+  }
 }
 
 struct PlayoutEnqueueResponse: Encodable {
@@ -668,11 +748,30 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
         .contains(.shouldResume)
       let wasForwarded = interruptionForwarded
       interruptionForwarded = false
-      keepAliveLog.log("interruption ended shouldResume=\(shouldResume) forwarded=\(wasForwarded)")
-      guard wasForwarded, shouldResume else { return }
+      // The system paused the playout player while it was playing, and JS
+      // never paused it: the webview never ran the forwarded pause because
+      // its content process is suspended while the native player alone
+      // carries the audio (an audiobook in CarPlay with the phone locked,
+      // #6444), or the .began fell inside the self-op window. The play event
+      // below would sit in the same queue, so the player has to be restarted
+      // here. Index -1 means the item already ended (inter-sentence gap);
+      // restarting it would replay its end and advance twice.
+      let resumeNatively =
+        playoutStarted && playoutCurrentIndex != -1 && playoutPlayer?.currentItem != nil
+        && playoutPlayer?.rate == 0
+      keepAliveLog.log(
+        "interruption ended shouldResume=\(shouldResume) forwarded=\(wasForwarded) native=\(resumeNatively)"
+      )
+      guard shouldResume, wasForwarded || resumeNatively else { return }
       // The interruption deactivated our session; reclaim before resuming.
       claimAudioSession()
-      triggerMediaSession("media-session-play")
+      if resumeNatively {
+        playoutPlayer?.rate = playoutRate
+        setKeepAlivePlaying(true)
+      }
+      if wasForwarded {
+        triggerMediaSession("media-session-play")
+      }
     @unknown default:
       break
     }
@@ -1031,12 +1130,21 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   private var playoutCurrentIndex = -1
   private var playoutRate: Float = 1.0
   private var playoutPlaying = false
+  // Playback was actually started by us (resume / Edge advance) and not paused
+  // since. playoutPlaying alone is set up front by start-session, before a
+  // continuous item has ever been played. A system interruption pauses the
+  // player without touching this, so it means "playing when interrupted".
+  private var playoutStarted = false
   private var playoutSessionEnded = false
   private var playoutPendingAdvance = false
   private var playoutGapTimer: Timer?
   private var playoutItemEndObserver: NSObjectProtocol?
-  // Path of the continuous file currently loaded via "load" (Media Overlay).
+  // Path of the continuous file currently loaded via "load" (Media Overlay),
+  // with its byte window when it plays one.
   private var playoutLoadedPath: String?
+  // The resource loader holds its delegate weakly; this keeps the window's
+  // delegate (and its open file) alive while the item plays.
+  private var playoutFileWindow: FileWindowLoader?
   private var playoutItemFailedObserver: NSObjectProtocol?
   private var playoutItemStatusObserver: NSKeyValueObservation?
 
@@ -1062,10 +1170,12 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
           invoke.resolve(PlayoutControlResponse(session: nil))
         case "pause":
           self.playoutPlaying = false
+          self.playoutStarted = false
           self.playoutPlayer?.pause()
           invoke.resolve(PlayoutControlResponse(session: nil))
         case "resume":
           self.playoutPlaying = true
+          self.playoutStarted = true
           if self.playoutPendingAdvance {
             self.playoutPendingAdvance = false
             self.playoutAdvance()
@@ -1087,7 +1197,18 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
             return
           }
           let startMs = args.positionMs ?? 0
-          guard self.loadContinuousFile(path: path, startMs: startMs) else {
+          var window: FileWindowLoader?
+          if let start = args.start, let end = args.end {
+            window = FileWindowLoader(
+              path: path, start: start, end: end, mimeType: args.contentType ?? "")
+            guard window != nil else {
+              invoke.reject("playout load: cannot open the file window")
+              return
+            }
+          }
+          let key = args.start.map { "\(path)#\($0)-\(args.end ?? 0)" } ?? path
+          guard self.loadContinuousFile(path: path, key: key, window: window, startMs: startMs)
+          else {
             invoke.reject("playout load: invalid URL")
             return
           }
@@ -1118,8 +1239,11 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
           return
         }
         self.playoutAnalysisQueue.async {
+          // AVURLAsset picks its decoder by extension; custom speech services
+          // may answer in WAV.
+          let ext = data.starts(with: Data("RIFF".utf8)) ? "wav" : "mp3"
           let url = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "tts-playout-\(args.session)-\(args.index).mp3")
+            "tts-playout-\(args.session)-\(args.index).\(ext)")
           do {
             try data.write(to: url)
           } catch {
@@ -1163,9 +1287,12 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // owns it). `path` is either a local file path (Media Overlay chapter
   // blobs, paired local audiobooks) or a remote http(s) URL (Audiobookshelf
   // streaming) — AVPlayer streams HTTP URLs natively, and the `?token=`
-  // query needs no header injection. Returns false if `path` is a malformed
+  // query needs no header injection. With `window`, AVPlayer reads that byte
+  // window of the local file instead. Returns false if `path` is a malformed
   // remote URL; callers must invoke.reject in that case.
-  private func loadContinuousFile(path: String, startMs: Double) -> Bool {
+  private func loadContinuousFile(
+    path: String, key: String, window: FileWindowLoader?, startMs: Double
+  ) -> Bool {
     // A prior Edge queue would fight continuous playback; clear it without
     // tearing down the session id the JS side is bound to.
     playoutGapTimer?.invalidate()
@@ -1181,8 +1308,8 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     // discontinuity seeks don't rebuild the item (audible glitch). Playback
     // stays under JS control (play/pause) — do not auto-resume here.
     let alreadyLoaded =
-      playoutLoadedPath == path && playoutPlayer?.currentItem != nil && playoutCurrentIndex == 0
-    playoutLoadedPath = path
+      playoutLoadedPath == key && playoutPlayer?.currentItem != nil && playoutCurrentIndex == 0
+    playoutLoadedPath = key
     if alreadyLoaded {
       seekPlayout(toMs: startMs)
       return true
@@ -1194,14 +1321,21 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       playoutPlayer = player
     }
     bindNowPlayingSession(to: playoutPlayer!)
-    let url: URL
-    if path.hasPrefix("http://") || path.hasPrefix("https://") {
+    let playerItem: AVPlayerItem
+    if let window = window {
+      // The URL only routes reads to the delegate; the window is in `window`.
+      guard let url = URL(string: "\(FileWindowLoader.scheme)://window/\(UUID().uuidString)")
+      else { return false }
+      let asset = AVURLAsset(url: url)
+      asset.resourceLoader.setDelegate(window, queue: window.queue)
+      playerItem = AVPlayerItem(asset: asset)
+    } else if path.hasPrefix("http://") || path.hasPrefix("https://") {
       guard let remote = URL(string: path) else { return false }
-      url = remote
+      playerItem = AVPlayerItem(url: remote)
     } else {
-      url = URL(fileURLWithPath: path)
+      playerItem = AVPlayerItem(url: URL(fileURLWithPath: path))
     }
-    let playerItem = AVPlayerItem(url: url)
+    playoutFileWindow = window
     playerItem.audioTimePitchAlgorithm = .timeDomain
     if let observer = playoutItemEndObserver {
       NotificationCenter.default.removeObserver(observer)
@@ -1279,7 +1413,9 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
           session: self.playoutSession,
           index: self.playoutCurrentIndex,
           positionMs: seconds.isFinite ? seconds * 1000.0 : 0,
-          playing: (self.playoutPlayer?.rate ?? 0) != 0
+          // Not `rate != 0`: the rate is set while a new item is still
+          // opening, and a clock run from there gets ahead of the audio.
+          playing: self.playoutPlayer?.timeControlStatus == .playing
         ))
     }
   }
@@ -1387,6 +1523,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     playoutPlayer?.replaceCurrentItem(with: playerItem)
     if playoutPlaying {
       playoutPlayer?.playImmediately(atRate: playoutRate)
+      playoutStarted = true
     }
     emitPlayoutEvent("chunk-start", index: item.index)
   }
@@ -1434,7 +1571,9 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     playoutSessionEnded = false
     playoutPendingAdvance = false
     playoutPlaying = false
+    playoutStarted = false
     playoutLoadedPath = nil
+    playoutFileWindow = nil
   }
 
   private func emitPlayoutEvent(_ type: String, index: Int? = nil) {

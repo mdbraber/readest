@@ -8,7 +8,7 @@
 | **Self-host docker stack** | `docker/` compose files, Caddy config, and Supabase DB migrations to run the full backend yourself | [5c19b4f](https://github.com/mdbraber/readest/commit/5c19b4f0) |
 | **Custom server discovery** | Runtime config API (`/api/public/runtime-config`) and `.well-known` endpoint so clients can discover your server URL automatically | [6544ef2](https://github.com/mdbraber/readest/commit/6544ef21) |
 | **Server switcher UI** | Settings panel where users can enter and test a custom server URL at runtime without rebuilding the app | [6544ef2](https://github.com/mdbraber/readest/commit/6544ef21) |
-| **KOReader plugin** | `apps/readest.koplugin/` — custom-server support, a single-flight token refresh with graduated retries while Wi-Fi settles after wake, the same authoring-time position rule as the app, and a push on close that bypasses the debounce. Pulls on open, wake and reconnect come from upstream's auto sync | [6854eb0](https://github.com/mdbraber/readest/commit/6854eb0b), [f3149a8](https://github.com/mdbraber/readest/commit/f3149a87) |
+| **KOReader plugin** | `apps/readest.koplugin/` — upstream's plugin plus: a custom server (Server settings: discover via `.well-known`/runtime config, or enter manually), the same authored-at position rule as the app (a first push sends 0 until a real move; an adopted position keeps its author's time while the view settles), the row for this exact file on pull, and graduated token-refresh retries while Wi-Fi settles after wake. Token refresh, push on close and re-login come from upstream | [6854eb0](https://github.com/mdbraber/readest/commit/6854eb0b), [f3149a8](https://github.com/mdbraber/readest/commit/f3149a87) |
 | **Reading-position sync** | Positions sync by "most recently authored wins" rather than "furthest wins", so going back on one device carries over to the others. Each config records when its position was authored (`progressUpdatedAt`); opening a book, changing settings or adopting another device's position never counts as a new move. The server merges the position on that timestamp independently of the rest of the config, in both directions, and its reply to every page-turn push carries any newer position from another device, so no extra requests are needed. Builds on upstream's pull retries, resume pulls and close flush | [1de24f4](https://github.com/mdbraber/readest/commit/1de24f49), [700ae30](https://github.com/mdbraber/readest/commit/700ae301) |
 | **Offline PWA** | Service worker rescues any page navigation offline: the library page falls back to its cached copy, other pages to the offline page (never another route's page). The web build uses webpack (`next build --webpack`) because Serwist only generates the service worker there | [1de24f4](https://github.com/mdbraber/readest/commit/1de24f49), [0e4d22e](https://github.com/mdbraber/readest/commit/0e4d22e0) |
 | **Auth for self-host** | Auth helpers adapted to resolve the Supabase URL and anon key from the configured server rather than hardcoded constants | [cda967a](https://github.com/mdbraber/readest/commit/cda967a5) |
@@ -16,7 +16,6 @@
 | **Self-host Docker image** | Runs the full Next.js server (`pnpm start-web`) instead of upstream's standalone tree, with the service worker built in. Marked `SELF_HOSTED` at build time so large book uploads get the self-hosted request-body limit. The fork's database migration is `900_fork_book_configs_progress_updated_at.sql`, numbered to stay clear of upstream's | [5c19b4f](https://github.com/mdbraber/readest/commit/5c19b4f0), [700ae30](https://github.com/mdbraber/readest/commit/700ae301) |
 | **iOS config anonymized** | Real bundle IDs, team IDs, and provisioning identifiers replaced with placeholders so the config is safe to commit publicly | [562fc30](https://github.com/mdbraber/readest/commit/562fc301) |
 | **CI/CD removed** | All upstream GitHub Actions workflows removed, including ones upstream adds later (currently also the Nix and AppImage workflows) — not needed on a personal fork | [bd79033](https://github.com/mdbraber/readest/commit/bd79033d) |
-| **Android updates per architecture** | The in-app updater picks the APK for the device's CPU (arm64, armv7, x86_64, x86) and falls back to the universal APK | [cda967a](https://github.com/mdbraber/readest/commit/cda967a5) |
 | **iOS dark icon** | `scripts/patch-ios-dark-icon.mjs` adds a dark-appearance app icon that survives `tauri ios init` | [6e59095](https://github.com/mdbraber/readest/commit/6e59095f) |
 | **DeepL dynamic endpoint** | DeepL translation provider resolves the API endpoint from the active server at call time instead of at module load | [14932ff](https://github.com/mdbraber/readest/commit/14932ffb) |
 
@@ -79,37 +78,35 @@ Several changes in this fork were directly ported from or inspired by the work o
 
 ## Features
 
-<div align="left">✅ Implemented</div>
 
-| **Feature**                                | **Description**                                                                                                        | **Status** |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ---------- |
-| **Multi-Format Support**                   | Support EPUB, PDF, MOBI, KF8 (AZW3), FB2, CBZ, TXT, MD (Markdown)                                                                      | ✅         |
-| **Scroll/Page View Modes**                 | Switch between scrolling or paginated reading modes.                                                                   | ✅         |
-| **Full-Text Search**                       | Search inside a book or across the current library shelf to find relevant sections.                                    | ✅         |
-| **Annotations and Highlighting**           | Add highlights, bookmarks, and notes to enhance your reading experience and use instant mode for quicker interactions. | ✅         |
-| **Dictionary/Wikipedia Lookup**            | Look up words with built-in sources or import local packs, including Yomitan ZIP/RDICT, from Settings → Custom Dictionaries. | ✅         |
-| **[Parallel Read][link-parallel-read]**    | Read two books or documents simultaneously in a split-screen view.                                                     | ✅         |
-| **Customize Font and Layout**              | Adjust font, layout, theme mode, and theme colors for a personalized experience.                                       | ✅         |
-| **Code Syntax Highlighting**               | Read software manuals with rich coloring of code examples.                                                             | ✅         |
-| **File Association and Open With**         | Quickly open files in Readest in your file browser with one-click.                                                     | ✅         |
-| **Library Management**                     | Organize, sort, and manage your entire ebook library.                                                                  | ✅         |
-| **OPDS/Calibre Integration**               | Integrate OPDS/Calibre to access online libraries and catalogs.                                                        | ✅         |
-| **Web Page Clipping**                      | Open websites, sign in, and clip pages with **From Web Browser**. **From Web Novel** can reuse your browser session to import selected chapters and their images. | ✅         |
-| **Translate with DeepL and Yandex**        | From a single sentence to the entire book—translate instantly.                                                         | ✅         |
-| **Audiobook Support**                      | Extend functionality to play and manage audiobooks.                                                        | ✅           |
-| **Text-to-Speech (TTS) Support**           | Enjoy smooth, multilingual narration—even within a single book.                                                        | ✅         |
-| [**Read-Along Narration**][link-readalong] | Play embedded EPUB 3 Media Overlays with timed highlighting, or pair a reflowable EPUB locally with DRM-free MP3, M4A, or M4B narration. [Storyteller][link-storyteller] remains an option for generating phrase-aligned EPUBs. | ✅         |
-| **Sync across Platforms**                  | Synchronize book files, reading progress, notes, and bookmarks across all supported platforms.                         | ✅         |
-| [**Sync with Koreader**][link-kosync-wiki] | Synchronize reading progress, notes, and bookmarks with [Koreader][link-koreader] devices.                             | ✅         |
-| **Accessibility**                          | Provides full keyboard navigation and support for screen readers such as VoiceOver, TalkBack, NVDA, and Orca.         | ✅         |
-| **Visual & Focus Aids**                    | Reading ruler, paragraph-by-paragraph reading mode, and speed reading features.                                        | ✅         |
+| **Feature**                                | **Description**                                                                                                        |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| **Multi-Format Support**                   | Support EPUB, PDF, MOBI, KF8 (AZW3), FB2, CBZ, TXT, HTML, MD (Markdown)                                                                      |
+| **Scroll/Page View Modes**                 | Switch between scrolling or paginated reading modes.                                                                   |
+| **Full-Text Search**                       | Search inside a book or across the current library shelf to find relevant sections.                                    |
+| **Annotations and Highlighting**           | Add highlights, bookmarks, and notes to enhance your reading experience and use instant mode for quicker interactions. |
+| **Dictionary/Wikipedia Lookup**            | Look up words with built-in sources or import local packs, including Yomitan ZIP/RDICT, from Settings → Custom Dictionaries. |
+| **[Parallel Read][link-parallel-read]**    | Read two books or documents simultaneously in a split-screen view.                                                     |
+| **Customize Font and Layout**              | Adjust font, layout, theme mode, and theme colors for a personalized experience.                                       |
+| **Code Syntax Highlighting**               | Read software manuals with rich coloring of code examples.                                                             |
+| **File Association and Open With**         | Quickly open files in Readest in your file browser with one-click.                                                     |
+| **Library Management**                     | Organize, sort, and manage your entire ebook library.                                                                  |
+| **OPDS/Calibre Integration**               | Integrate OPDS/Calibre to access online libraries and catalogs.                                                        |
+| **Web Page Clipping**                      | Open websites, sign in, and clip pages with **From Web Browser**. **From Web Novel** can reuse your browser session to import selected chapters and their images. |
+| **Translate with DeepL and Yandex**        | From a single sentence to the entire book—translate instantly.                                                         |
+| **Audiobook Support**                      | Extend functionality to play and manage audiobooks.                                                        |
+| **Text-to-Speech (TTS) Support**           | Enjoy smooth, multilingual narration—even within a single book.                                                        |
+| [**Read-Along Narration**][link-readalong] | Play embedded EPUB 3 Media Overlays with timed highlighting, or pair a reflowable EPUB locally with DRM-free MP3, M4A, or M4B narration. [Storyteller][link-storyteller] remains an option for generating phrase-aligned EPUBs. |
+| **Sync across Platforms**                  | Synchronize book files, reading progress, notes, and bookmarks across all supported platforms.                         |
+| [**Sync with Koreader**][link-kosync-wiki] | Synchronize reading progress, notes, and bookmarks with [Koreader][link-koreader] devices.                             |
+| **Accessibility**                          | Provides full keyboard navigation and support for screen readers such as VoiceOver, TalkBack, NVDA, and Orca.         |
+| **Visual & Focus Aids**                    | Reading ruler, paragraph-by-paragraph reading mode, and speed reading features.                                        |
 
 ## Planned Features
 
-<div align="left">🛠 Building</div>
-<div align="left">🔄 Planned</div>
+<div align="right">🛠 Building  |  🔄 Planned</div>
 
-| **Feature**                     | **Description**                                                            | **Priority** |
+| **Feature**                     | **Description**                                                            | |
 | ------------------------------- | -------------------------------------------------------------------------- | ------------ |
 | **AI-Powered Summarization**    | Generate summaries of books or chapters using AI for quick insights.       | 🛠           |
 | **Advanced Reading Stats**      | Track reading time, pages read, and more for detailed insights.            | 🛠           |
@@ -319,7 +316,7 @@ We would also like to thank the [Web Chinese Fonts Plan](https://chinese-font.ne
 [badge-discord]: https://img.shields.io/discord/1314226120886976544?color=5865F2&label=discord&labelColor=black&logo=discord&logoColor=white&style=flat-square
 [badge-hellogithub]: https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=8a5b6ade2aee461a8bd94e59200682a7&claim_uid=eRLUbPOy2qZtDgw&theme=small
 [badge-donate]: https://donate.readest.com/badge.svg
-[badge-deepwiki]: https://deepwiki.com/badge.svg
+[badge-deepwiki]: https://img.shields.io/badge/Ask-DeepWiki-blue
 [badge-reddit]: https://img.shields.io/reddit/subreddit-subscribers/readest?style=flat&logo=reddit&color=F37E41
 [badge-language-coverage]: https://img.shields.io/badge/coverage-53%25%20population%20🌍-green
 [link-donate]: https://donate.readest.com/?tickers=btc%2Ceth%2Csol%2Cusdc

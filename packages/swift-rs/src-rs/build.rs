@@ -269,7 +269,12 @@ impl SwiftLinker {
                 // Release/Debug configuration
                 .args(["-c", configuration])
                 // Where the artifacts will be generated to
-                .args(["--build-path", &out_path.display().to_string()]);
+                .args(["--build-path", &out_path.display().to_string()])
+                // Swift 6.4 defaults to Swift Build, which prelinks each module
+                // with its @_cdecl entry points made local (Rust can't link
+                // them) and writes to `Products/<Config>-<sdk>` instead of the
+                // triple directory linked below.
+                .args(["--build-system", "native"]);
 
             // FORK PATCH (Xcode 27 / Swift 6.4): the default Swift Build engine
             // prelinks each package into one object and turns non-public

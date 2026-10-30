@@ -68,6 +68,7 @@ class SetScreenWakeLockRequestArgs: Decodable {
 
 class SetScreenBrightnessRequestArgs: Decodable {
   let brightness: Float?
+  let persist: Bool?
 }
 
 class CopyUriToPathRequestArgs: Decodable {
@@ -426,6 +427,8 @@ class WebViewLifecycleManager: NSObject {
   private var isMonitoring = false
   private var lastBackgroundTime: Date?
   private var backgroundTimeThreshold: TimeInterval = 180.0
+  /// Called when the page is lost or replaced by a new document.
+  var onDocumentChange: (() -> Void)?
 
   func startMonitoring(webView: WKWebView) {
     self.webView = webView
@@ -553,6 +556,7 @@ extension WebViewLifecycleManager: WKNavigationDelegate {
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     logger.error("WebViewLifecycleManager: WebContent process TERMINATED!️")
+    onDocumentChange?()
     recoverWebView(webView, reason: "process_terminated")
 
     if let original = originalNavigationDelegate,
@@ -613,6 +617,7 @@ extension WebViewLifecycleManager: WKNavigationDelegate {
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    onDocumentChange?()
     if let original = originalNavigationDelegate,
       original.responds(to: #selector(webView(_:didCommit:)))
     {
@@ -654,6 +659,7 @@ class NativeBridgePlugin: Plugin {
   // interrupted turn from removing the next turn's cover.
   private var turnCoverView: UIView?
   private var turnCoverToken: Int = 0
+  private var nativePaper: NativePaperTurn?
   private var authSession: ASWebAuthenticationSession?
   private var currentOrientationMask: UIInterfaceOrientationMask = .all
   private var originalDelegate: UIApplicationDelegate?
@@ -670,7 +676,9 @@ class NativeBridgePlugin: Plugin {
   // leaving the system stuck at the app's level until the user nudges it
   // manually (issue #4885). We remember the value that was there before the
   // first override so we can hand it back whenever the app leaves the
-  // foreground; on return the system value stands and the override is dropped.
+  // foreground; on return the override is re-applied over the fresh system
+  // value. A `persist` write (System Screen Brightness mode) is not an override:
+  // it becomes the system brightness and is never handed back (#6374).
   private var appDesiredBrightness: CGFloat?
   private var systemBrightnessBeforeOverride: CGFloat?
 
@@ -693,6 +701,7 @@ class NativeBridgePlugin: Plugin {
 
     webViewLifecycleManager = WebViewLifecycleManager()
     webViewLifecycleManager?.startMonitoring(webView: webview)
+    webViewLifecycleManager?.onDocumentChange = { [weak self] in self?.nativePaper?.reset() }
     logger.log("NativeBridgePlugin: WebView lifecycle monitoring activated")
 
     // Forward Apple Pencil double-tap / squeeze gestures as native keys for
@@ -702,6 +711,29 @@ class NativeBridgePlugin: Plugin {
     let pencilInteraction = UIPencilInteraction()
     pencilInteraction.delegate = pencilHandler
     webview.addInteraction(pencilInteraction)
+
+    // iPhone Duo: folding the inner display part way changes the folding
+    // region without resizing the web view, so tell JS to refetch it.
+    #if canImport(UIKit, _version: 9127.0.85)  // iOS 27.1 SDK: the hinge API
+    if NativeBridgePlugin.isIPhoneDuo, #available(iOS 27.1, *) {
+      let hingeInteraction = UIHingeInteraction { [weak self] _, update in
+        guard let self else { return }
+        let status = NativeBridgePlugin.hingeStatusName(update.hinge?.status)
+        let statusChanged = status != self.lastHingeStatus
+        self.lastHingeStatus = status
+        // The folding region can change with the angle inside one status, so
+        // forward those too, at most every 250ms plus one trailing update.
+        if statusChanged || Date().timeIntervalSince(self.lastHingeEvent) >= 0.25 {
+          self.sendHingeEvent()
+        } else if self.pendingHingeEvent == nil {
+          let event = DispatchWorkItem { [weak self] in self?.sendHingeEvent() }
+          self.pendingHingeEvent = event
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: event)
+        }
+      }
+      webview.addInteraction(hingeInteraction)
+    }
+    #endif
 
     // The WKWebView never fires the `prefers-color-scheme` media query
     // `change` event while the app stays foregrounded, so observe the
@@ -760,10 +792,13 @@ class NativeBridgePlugin: Plugin {
   }
 
   @objc func appDidBecomeActive() {
-    // The system owns brightness across a background trip: drop our override and
-    // keep whatever brightness the system shows now.
-    appDesiredBrightness = nil
-    systemBrightnessBeforeOverride = nil
+    // Re-capture the system value (the user may have changed it in Control
+    // Center) and re-apply the override. Control Center only resigns active and
+    // never fires `visibilitychange`, so JS can't re-apply it here (#6374).
+    if let desired = appDesiredBrightness {
+      systemBrightnessBeforeOverride = UIScreen.main.brightness
+      UIScreen.main.brightness = desired
+    }
     if volumeKeyHandler != nil {
       activateVolumeKeyInterception()
     }
@@ -829,6 +864,8 @@ class NativeBridgePlugin: Plugin {
           "groupId": save.groupId,
           "groupName": save.groupName,
           "htmlFile": save.htmlFile,
+          "textFile": save.textFile,
+          "title": save.title,
           "addedAt": save.addedAt,
         ]
       }
@@ -1058,21 +1095,61 @@ class NativeBridgePlugin: Plugin {
     let darkMode = args.darkMode
 
     DispatchQueue.main.async {
-      UIApplication.shared.setStatusBarHidden(!visible, with: .none)
-
-      let windows = UIApplication.shared.connectedScenes
-        .compactMap { $0 as? UIWindowScene }
-        .flatMap { $0.windows }
-
-      let keyWindow = windows.first(where: { $0.isKeyWindow }) ?? windows.first
-      if let keyWindow = keyWindow {
-        keyWindow.overrideUserInterfaceStyle = darkMode ? .dark : .light
-        keyWindow.layoutIfNeeded()
-      } else {
+      guard let keyWindow = self.appWindow() else {
         logger.error("No key window found")
+        invoke.resolve(["success": false, "error": "No key window found"])
+        return
+      }
+      keyWindow.overrideUserInterfaceStyle = darkMode ? .dark : .light
+      let before = keyWindow.safeAreaInsets
+      // Apps built with the iOS 27 SDK can no longer hide the status bar with
+      // UIApplication.setStatusBarHidden (SDK 26 builds still can), so hide it
+      // through the root view controller. tao's TaoUIViewController implements
+      // prefersStatusBarHidden and setPrefersStatusBarHidden:, which calls
+      // setNeedsStatusBarAppearanceUpdate. Needs
+      // UIViewControllerBasedStatusBarAppearance = YES in Info.plist.
+      let applied = self.setPrefersStatusBarHidden(!visible, on: keyWindow.rootViewController)
+      keyWindow.layoutIfNeeded()
+      // The safe area follows the status bar a moment later (iPhone Duo's side
+      // strip is an 84pt inset on the inner display). Resolve once it has, so
+      // a follow-up get_safe_area_insets reads the insets for the new state.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        let after = keyWindow.safeAreaInsets
+        logger.log(
+          "set_system_ui_visibility visible=\(visible) insets before=\(NSCoder.string(for: before), privacy: .public) after=\(NSCoder.string(for: after), privacy: .public)"
+        )
+        if applied {
+          invoke.resolve(["success": true])
+        } else {
+          invoke.resolve(["success": false, "error": "Root view controller cannot hide the status bar"])
+        }
       }
     }
-    invoke.resolve(["success": true])
+  }
+
+  /// The window that hosts the webview. It exists even before tao's window has
+  /// a UIWindowScene (a CarPlay-first launch), so prefer it over the scene
+  /// lookup, which is the fallback.
+  private func appWindow() -> UIWindow? {
+    if let window = webView?.window { return window }
+    let windows = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+    return windows.first(where: { $0.isKeyWindow }) ?? windows.first
+  }
+
+  /// Returns false when the view controller does not respond to tao's
+  /// `setPrefersStatusBarHidden:`, so the caller can report the failure.
+  private func setPrefersStatusBarHidden(_ hidden: Bool, on viewController: UIViewController?) -> Bool {
+    let selector = NSSelectorFromString("setPrefersStatusBarHidden:")
+    guard let viewController = viewController, viewController.responds(to: selector) else {
+      logger.error("Root view controller cannot hide the status bar: \(String(describing: viewController))")
+      return false
+    }
+    typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+    let setter = unsafeBitCast(viewController.method(for: selector), to: Setter.self)
+    setter(viewController, selector, hidden)
+    return true
   }
 
   @objc public func get_sys_fonts_list(_ invoke: Invoke) throws {
@@ -1171,6 +1248,10 @@ class NativeBridgePlugin: Plugin {
             rootVC.setNeedsUpdateOfSupportedInterfaceOrientations()
           }
         }
+        // Release any iOS 26 lock first so it can't block this request.
+        if #available(iOS 26.0, *) {
+          OrientationLock.apply(.all, in: windowScene)
+        }
         if orientationMask == .all {
           windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .all)) { error in
             logger.error("Orientation update error: \(error.localizedDescription)")
@@ -1181,6 +1262,14 @@ class NativeBridgePlugin: Plugin {
         } else {
           windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: orientationMask)) { error in
             logger.error("Orientation update error: \(error.localizedDescription)")
+            // Resizable scenes refuse the request; lock through the iOS 26
+            // preference instead, unless the reader has picked again since.
+            if #available(iOS 26.0, *) {
+              DispatchQueue.main.async {
+                guard self.currentOrientationMask == orientationMask else { return }
+                OrientationLock.apply(orientationMask, in: windowScene)
+              }
+            }
           }
         }
       }
@@ -1333,6 +1422,10 @@ class NativeBridgePlugin: Plugin {
         // Android's BRIGHTNESS_OVERRIDE_NONE. Restore the pre-override brightness
         // so iOS resumes ambient auto-brightness.
         self.releaseBrightnessControl()
+      } else if args.persist == true {
+        self.appDesiredBrightness = nil
+        self.systemBrightnessBeforeOverride = nil
+        UIScreen.main.brightness = CGFloat(brightness)
       } else {
         if self.systemBrightnessBeforeOverride == nil {
           self.systemBrightnessBeforeOverride = UIScreen.main.brightness
@@ -1441,16 +1534,101 @@ class NativeBridgePlugin: Plugin {
     }
   }
 
+  // The viewport size cannot identify the device, and UIKit's hinge API is
+  // only in the iOS 27.1 SDK, so iPhone Duo is recognized by its model.
+  private static let iPhoneDuoModelIdentifiers: Set<String> = ["iPhone19,4"]
+
+  private static let isIPhoneDuo: Bool = {
+    let identifier: String
+    if let simulated = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] {
+      identifier = simulated
+    } else {
+      var systemInfo = utsname()
+      uname(&systemInfo)
+      identifier = withUnsafePointer(to: &systemInfo.machine) {
+        $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+      }
+    }
+    return iPhoneDuoModelIdentifiers.contains(identifier)
+  }()
+
+  #if canImport(UIKit, _version: 9127.0.85)
+  @available(iOS 27.1, *)
+  private static func hingeStatusName(_ status: UIHinge.Status?) -> String {
+    switch status {
+    case .closed: return "closed"
+    case .partiallyOpen: return "partial"
+    case .fullyOpen: return "open"
+    default: return "unknown"
+    }
+  }
+  #endif
+
+  private var lastHingeStatus = "unknown"
+  private var lastHingeEvent = Date.distantPast
+  // The trailing update, cancelled when an update is sent before it runs.
+  private var pendingHingeEvent: DispatchWorkItem?
+
+  private func sendHingeEvent() {
+    pendingHingeEvent?.cancel()
+    pendingHingeEvent = nil
+    lastHingeEvent = Date()
+    trigger("duo-fold-changed", data: ["status": lastHingeStatus])
+  }
+
+  // The iPhone Duo folding region in window points (CSS px in the full-window
+  // web view), or nil off the Duo, before iOS 27.1, or on the cover display.
+  // Inactive regions are reported too, so the page knows where the crease
+  // is while the display is flat.
+  private func foldState(in window: UIWindow) -> [String: Any]? {
+    #if canImport(UIKit, _version: 9127.0.85)
+    guard NativeBridgePlugin.isIPhoneDuo, #available(iOS 27.1, *) else { return nil }
+    let regions = window.reservedRegions(kind: .division, options: .includeInactive)
+    guard let region = regions.first(where: { $0.isActive }) ?? regions.first else {
+      return ["status": lastHingeStatus]
+    }
+    return [
+      "status": lastHingeStatus,
+      "regionActive": region.isActive,
+      "region": [
+        "x": region.frame.origin.x,
+        "y": region.frame.origin.y,
+        "width": region.frame.size.width,
+        "height": region.frame.size.height
+      ]
+    ]
+    #else
+    return nil
+    #endif
+  }
+
   @objc public func get_safe_area_insets(_ invoke: Invoke) {
     DispatchQueue.main.async {
-      if let window = UIApplication.shared.windows.first {
+      if let window = self.appWindow() {
         let insets = window.safeAreaInsets
-        invoke.resolve([
+        // Rounded screen corners are not part of the safe area; report the
+        // bottom radius so the reader footer can keep clear of the curve. The
+        // window's own effective radius is 0, but a window-sized child with a
+        // container-concentric configuration resolves to the display radius.
+        var bottomCornerRadius: CGFloat = 0
+        if #available(iOS 26.0, *) {
+          let probe = UIView(frame: window.bounds)
+          probe.cornerConfiguration = .corners(radius: .containerConcentric())
+          window.addSubview(probe)
+          bottomCornerRadius = probe.effectiveRadius(corner: [.bottomLeft, .bottomRight])
+          probe.removeFromSuperview()
+        }
+        var response: [String: Any] = [
           "top": insets.top,
           "left": insets.left,
           "bottom": insets.bottom,
-          "right": insets.right
-        ])
+          "right": insets.right,
+          "bottomCornerRadius": bottomCornerRadius,
+          "isIPhoneDuo": NativeBridgePlugin.isIPhoneDuo,
+          "statusBarHidden": window.rootViewController?.prefersStatusBarHidden ?? false
+        ]
+        if let fold = self.foldState(in: window) { response["fold"] = fold }
+        invoke.resolve(response)
       } else {
         invoke.resolve([
           "error": "No window found",
@@ -1848,10 +2026,11 @@ class NativeBridgePlugin: Plugin {
     invoke.resolve()
   }
 
-  /// Read + delete a page-HTML file the Share Extension captured from
-  /// the user's signed-in Safari tab (App Group `SharedClips/`). Resolves
-  /// `{ html }`, or `{}` when the file is missing/unreadable — the JS
-  /// caller falls back to the `clip_url` re-fetch.
+  /// Read + delete a file the Share Extension wrote to App Group
+  /// `SharedClips/`: page HTML captured from the user's signed-in Safari
+  /// tab, or shared text. Resolves `{ html }` with the file's text, or `{}`
+  /// when the file is missing/unreadable — for HTML the JS caller falls
+  /// back to the `clip_url` re-fetch.
   @objc public func read_share_clip_html(_ invoke: Invoke) {
     let args: ReadShareClipHtmlArgs
     do {
@@ -1993,16 +2172,30 @@ class NativeBridgePlugin: Plugin {
     invoke.resolve(["success": false])
   }
 
-  @objc public func update_reading_widget(_ invoke: Invoke) {
+  // iOS has no e-ink panel to drive, so the deep refresh is never supported.
+  @objc public func is_eink_refresh_supported(_ invoke: Invoke) {
+    invoke.resolve(["supported": false])
+  }
+
+  @objc public func update_bookshelf_widget(_ invoke: Invoke) {
     guard let args = try? invoke.parseArgs(UpdateReadingWidgetRequestArgs.self) else {
       return invoke.reject("Failed to parse arguments")
     }
+    // The iOS widget shows books only; group tiles are an Android feature.
+    let books = args.items.compactMap { item -> UpdateReadingWidgetBookArgs? in
+      guard item.type == "book", let hash = item.hash, let coverPath = item.coverPath else {
+        return nil
+      }
+      return UpdateReadingWidgetBookArgs(
+        hash: hash, title: item.title ?? "", author: item.author ?? "",
+        percent: item.percent ?? 0, coverPath: coverPath)
+    }
     DispatchQueue.global(qos: .utility).async {
-      for book in args.books {
+      for book in books {
         ReadingWidgetWriter.writeThumbnail(hash: book.hash, sourcePath: book.coverPath)
       }
       let snapshot = ReadingWidgetWriter.Snapshot(
-        books: args.books.map {
+        books: books.map {
           .init(hash: $0.hash, title: $0.title, author: $0.author, percent: $0.percent)
         },
         sectionTitle: args.sectionTitle,
@@ -2011,6 +2204,17 @@ class NativeBridgePlugin: Plugin {
       ReadingWidgetWriter.write(snapshot: snapshot)
       invoke.resolve()
     }
+  }
+
+  // iOS has no per-instance configurable widget yet (one default snapshot,
+  // written above); these two resolve as no-ops so a caller gets a clean
+  // empty result instead of a bridge "unknown command" failure.
+  @objc public func get_bookshelf_widget_instances(_ invoke: Invoke) {
+    invoke.resolve(["instances": [] as [Any]])
+  }
+
+  @objc public func set_bookshelf_widget_catalog(_ invoke: Invoke) {
+    invoke.resolve()
   }
 
   /// Snapshot a region of the webview for the mesh page-curl texture
@@ -2084,6 +2288,24 @@ class NativeBridgePlugin: Plugin {
       self.turnCoverToken += 1
       self.turnCoverView = cover
       invoke.resolve(["token": self.turnCoverToken])
+    }
+  }
+
+  /// Native paper curl; see NativePaperTurn. Only page identities, gesture
+  /// data and acknowledgements cross this command, never page pixels.
+  @objc public func paper_curl(_ invoke: Invoke) {
+    guard let args = try? invoke.parseArgs(NativePaperArgs.self) else {
+      return invoke.reject("Failed to parse arguments")
+    }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let webView = self.webView else {
+        return invoke.reject("WebView not available")
+      }
+      let paper = self.nativePaper ?? NativePaperTurn(webView: webView)
+      self.nativePaper = paper
+      paper.command(args) { result, error in
+        if let error { invoke.reject(error) } else { invoke.resolve(result ?? [:]) }
+      }
     }
   }
 
@@ -2338,8 +2560,18 @@ struct UpdateReadingWidgetBookArgs: Decodable {
   let percent: Int
   let coverPath: String
 }
+// One grid tile from JS: a "book" carries the book fields, a "group" other
+// fields this platform ignores.
+struct UpdateReadingWidgetItemArgs: Decodable {
+  let type: String
+  let hash: String?
+  let title: String?
+  let author: String?
+  let percent: Int?
+  let coverPath: String?
+}
 struct UpdateReadingWidgetRequestArgs: Decodable {
-  let books: [UpdateReadingWidgetBookArgs]
+  let items: [UpdateReadingWidgetItemArgs]
   let sectionTitle: String
   let emptyTitle: String
 }

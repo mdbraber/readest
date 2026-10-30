@@ -7,13 +7,13 @@ local UIManager = require("ui/uimanager")
 local logger = require("logger")
 local sha2 = require("ffi/sha2")
 local T = require("ffi/util").template
-local util = require("util")
 local _ = require("readest_i18n")
 
 local SyncAuth = require("readest_syncauth")
 local SyncConfig = require("readest_syncconfig")
 local SyncAnnotations = require("readest_syncannotations")
 local SyncStats = require("readest_syncstats")
+local SyncError = require("readest_syncerror")
 local SelfUpdate = require("readest_selfupdate")
 
 local ReadestSync = WidgetContainer:new{
@@ -37,32 +37,37 @@ local function wifiEnableAction()
     return G_reader_settings:readSetting("wifi_enable_action") or "prompt"
 end
 
--- After WiFi (re)associates on wake, the route to the sync host can take
--- several seconds to become usable even though isOnline() already returns
--- true (it only checks Microsoft's NCSI DNS host, not our backend). A token
--- refresh fired in that window fails at the network level ("Unknown error",
--- nil response) — verified against server logs, which show no record of the
--- failed attempts (they die in transit) and a 200 once the route settles.
--- Retry the resume pull with a graduated backoff: dense early (delay grows
--- STEP × attempt) to catch the common case where the route settles within a
--- few seconds, widening up to MAX_DELAY to cover the occasional ~30s settle
--- after very long inactivity. Attempts land at ~2,6,12,20,28,36s. The retry
--- cap stops quickly if the refresh token is actually revoked.
+-- Fork: after Wi-Fi reassociates on wake, the route to the sync host can take
+-- several seconds to become usable even though isOnline() already reports
+-- true (it only resolves a DNS name, not our backend). A token refresh fired
+-- in that window fails at the network level and never reaches the server.
+-- Retry the background pull's refresh with a graduated backoff: attempts land
+-- at ~2, 6, 12, 20, 28 and 36s, which covers the occasional ~30s settle after
+-- a long sleep. A rejected refresh token is not retried.
 local REFRESH_RETRY_MAX       = 6   -- retries after the initial attempt
 local REFRESH_RETRY_STEP      = 2   -- delay grows STEP × attempt …
 local REFRESH_RETRY_MAX_DELAY = 8   -- … capped here (seconds)
+local REFRESH_FINAL_ERRORS = {
+    ["session expired"] = true,
+    ["authentication required"] = true,
+    ["session changed"] = true,
+    ["no auth client"] = true,
+}
 local SUPABAE_ANON_KEY_BASE64 = "ZXlKaGJHY2lPaUpJVXpJMU5pSXNJblI1Y0NJNklrcFhWQ0o5LmV5SnBjM01pT2lKemRYQmhZbUZ6WlNJc0luSmxaaUk2SW5aaWMzbDRablZ6YW1weFpIaHJhbkZzZVhOaklpd2ljbTlzWlNJNkltRnViMjRpTENKcFlYUWlPakUzTXpReE1qTTJOekVzSW1WNGNDSTZNakEwT1RZNU9UWTNNWDAuM1U1VXFhb3VfMVNnclZlMWVvOXJBcGMwdUtqcWhwUWRVWGh2d1VIbVVmZw=="
 
 local DEFAULT_API_BASE_URL = "https://web.readest.com"
-local DEFAULT_SUPABASE_URL = "https://readest.supabase.co"
+local DEFAULT_SUPABASE_URL = "https://vbsyxfusjjqdxkjqlysc.supabase.co"
 local DEFAULT_SUPABASE_ANON_KEY = sha2.base64_to_bin(SUPABAE_ANON_KEY_BASE64)
 
 ReadestSync.default_settings = {
+    -- Fork: custom server (see showServerSettings).
     server_url = nil,
     api_base_url = DEFAULT_API_BASE_URL,
     supabase_url = DEFAULT_SUPABASE_URL,
     supabase_anon_key = DEFAULT_SUPABASE_ANON_KEY,
     auto_sync = false,
+    -- Fork: let an automatic pull move this device back to a position that
+    -- another device authored more recently.
     sync_progress_backwards = false,
     user_email = nil,
     user_name = nil,
@@ -84,36 +89,12 @@ function ReadestSync:init()
     if self.settings.localsend_enabled == nil then
         self.settings.localsend_enabled = true
     end
-
-    -- Migrate: old api_url (with /api suffix) → api_base_url (no /api suffix).
-    if self.settings.api_url and not self.settings.api_base_url then
-        self.settings.api_base_url = self.settings.api_url:gsub("/api/?$", "")
-        self.settings.api_url = nil
+    -- The URL is saved with the rest of the settings, so move installs off
+    -- the former vanity host before it is retired.
+    if self.settings.supabase_url == "https://readest.supabase.co" then
+        self.settings.supabase_url = self.default_settings.supabase_url
     end
-    -- Migrate: remote_progress_wins → sync_progress_backwards (clearer name for
-    -- the "let an older remote position move us backwards" toggle).
-    if self.settings.remote_progress_wins ~= nil and self.settings.sync_progress_backwards == nil then
-        self.settings.sync_progress_backwards = self.settings.remote_progress_wins
-        self.settings.remote_progress_wins = nil
-    end
-    -- Back-fill any keys added to default_settings that are absent from the
-    -- stored table (e.g. api_base_url for users upgrading from an older version).
-    local settings_changed = false
-    -- Removed: pull_on_resume. Auto sync now pulls on open, wake and reconnect
-    -- (scheduleBackgroundPull), which is what that separate toggle did.
-    if self.settings.pull_on_resume ~= nil then
-        self.settings.pull_on_resume = nil
-        settings_changed = true
-    end
-    for k, v in pairs(self.default_settings) do
-        if self.settings[k] == nil then
-            self.settings[k] = v
-            settings_changed = true
-        end
-    end
-    if settings_changed then
-        G_reader_settings:saveSetting("readest_sync", self.settings)
-    end
+    self:migrateForkSettings()
 
     local meta = dofile(self.path .. "/_meta.lua")
     self.installed_version = meta and meta.version and tostring(meta.version)
@@ -135,6 +116,36 @@ function ReadestSync:init()
     -- LocalSend receive (module singleton; re-attaches on context switch).
     self.localsend = require("readest_localsend")
     self.localsend:init(self)
+end
+
+-- Fork settings from earlier plugin versions.
+function ReadestSync:migrateForkSettings()
+    local s = self.settings
+    local changed = false
+    -- api_url (with an /api suffix) became api_base_url (without).
+    if s.api_url then
+        if not s.api_base_url then s.api_base_url = (s.api_url:gsub("/api/?$", "")) end
+        s.api_url = nil
+        changed = true
+    end
+    -- remote_progress_wins was renamed sync_progress_backwards.
+    if s.remote_progress_wins ~= nil then
+        if s.sync_progress_backwards == nil then s.sync_progress_backwards = s.remote_progress_wins end
+        s.remote_progress_wins = nil
+        changed = true
+    end
+    -- pull_on_resume is gone: auto sync pulls on open, wake and reconnect.
+    if s.pull_on_resume ~= nil then
+        s.pull_on_resume = nil
+        changed = true
+    end
+    if s.api_base_url == nil then
+        s.api_base_url = DEFAULT_API_BASE_URL
+        changed = true
+    end
+    if changed and s ~= self.default_settings then
+        G_reader_settings:saveSetting("readest_sync", s)
+    end
 end
 
 -- Register Library actions (Open / Push / Pull) — available in both
@@ -166,9 +177,9 @@ function ReadestSync:onDispatcherRegisterReaderActions()
 end
 
 function ReadestSync:onReaderReady()
+    -- Fork: the position the book opens at is the baseline, not a move.
+    SyncConfig:seedOpenPosition(self.ui)
     if self.settings.auto_sync and self.settings.access_token then
-        self._refresh_retries = 0
-        self._refresh_retry_scheduled = false
         -- Defer the per-book pull so the reader is interactive first (issue #5006).
         self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
     end
@@ -178,19 +189,46 @@ end
 -- Schedule the background pull of the open book's config, notes and stats.
 -- Coalesce open/wake/reconnect triggers. All requests run asynchronously,
 -- so stats can start alongside config and notes. Closing cancels the task.
-function ReadestSync:scheduleBackgroundPull(delay)
+function ReadestSync:scheduleBackgroundPull(delay, is_retry)
     if self.background_pull_task then
         UIManager:unschedule(self.background_pull_task)
     end
+    if not is_retry then self.refresh_retries = 0 end
     self.background_pull_task = function()
         self.background_pull_task = nil
+        self:runBackgroundPull()
+    end
+    UIManager:scheduleIn(delay, self.background_pull_task)
+end
+
+function ReadestSync:runBackgroundPull()
+    local function pull()
         self:pullBookConfig(false)
         self:pullBookNotes(false)
         if self.settings.auto_sync and self.settings.access_token then
             self:pullBookStats(false)
         end
     end
-    UIManager:scheduleIn(delay, self.background_pull_task)
+    -- Offline: the pulls defer themselves until NetworkConnected.
+    if not (self.settings.access_token and self.settings.refresh_token)
+            or self.settings.auth_required or not NetworkMgr:isOnline() then
+        return pull()
+    end
+    -- Fork: refresh first, retrying while the route settles (see
+    -- REFRESH_RETRY_MAX).
+    local document = self.ui.document
+    SyncAuth:withFreshToken(self.settings, self.path, function(ok, err)
+        if self.ui.document ~= document then return end
+        if ok or REFRESH_FINAL_ERRORS[err]
+                or (self.refresh_retries or 0) >= REFRESH_RETRY_MAX then
+            self.refresh_retries = 0
+            return pull()
+        end
+        self.refresh_retries = (self.refresh_retries or 0) + 1
+        local delay = math.min(REFRESH_RETRY_STEP * self.refresh_retries, REFRESH_RETRY_MAX_DELAY)
+        logger.dbg("ReadestSync: token refresh failed (" .. tostring(err) .. "); retry", self.refresh_retries, "in", delay, "s")
+        self:scheduleBackgroundPull(delay, true)
+    end)
 end
 
 -- Reverse-lookup table: file extension (lowercase) → Readest format
@@ -574,8 +612,7 @@ function ReadestSync:_uploadBookRow(store, file, hash, format)
             if status == 403 and msg and msg:find("quota", 1, true) then
                 text = _("Storage quota exceeded.")
             else
-                text = _("Upload failed.")
-                    .. " (" .. tostring(msg or status) .. ")"
+                text = SyncError.withDetail(_("Upload failed."), msg, status)
             end
             UIManager:show(InfoMessage:new{ text = text, timeout = 4 })
             return
@@ -614,6 +651,22 @@ function ReadestSync:addToMainMenu(menu_items)
                 separator = true,
             },
             {
+                text = _("Auto sync"),
+                checked_func = function() return self.settings.auto_sync end,
+                callback = function()
+                    self:onReadestSyncToggleAutoSync()
+                end,
+            },
+            {
+                text = _("Allow reading progress to sync backwards"),
+                help_text = _("When another device has read this book more recently, an automatic pull also moves this device back to its position. A manual pull always may."),
+                checked_func = function() return self.settings.sync_progress_backwards end,
+                callback = function()
+                    self.settings.sync_progress_backwards = not self.settings.sync_progress_backwards
+                    G_reader_settings:saveSetting("readest_sync", self.settings)
+                end,
+            },
+            {
                 text_func = function()
                     return SyncAuth:needsLogin(self.settings) and _("Log in Readest Account")
                         or T(_("Log out as %1"), self.settings.user_name or "")
@@ -628,21 +681,6 @@ function ReadestSync:addToMainMenu(menu_items)
                             SyncAuth:logout(self.settings, self.path, menu)
                         end
                     end
-                end,
-            },
-            {
-                text = _("Auto sync"),
-                checked_func = function() return self.settings.auto_sync end,
-                callback = function()
-                    self:onReadestSyncToggleAutoSync()
-                end,
-            },
-            {
-                text = _("Allow reading progress to sync backwards"),
-                checked_func = function() return self.settings.sync_progress_backwards end,
-                callback = function()
-                    self.settings.sync_progress_backwards = not self.settings.sync_progress_backwards
-                    G_reader_settings:saveSetting("readest_sync", self.settings)
                 end,
                 separator = true,
             },
@@ -775,14 +813,11 @@ end
 
 -- ── Sync helpers (thin wrappers around modules) ────────────────────
 
--- Resolve an authenticated sync client, refreshing the token first if it is
--- near or past expiry, then invoke `callback(client)` (or callback(nil) when
--- unavailable). Async because the refresh is async: building the client
--- synchronously after kicking off a refresh would send a stale/expired Bearer
--- token (sync then silently no-ops after a long sleep — the token is expired,
--- getReadestSyncClient returns nil, and the just-started refresh lands too
--- late for this call). Routing through withFreshToken awaits the new token.
-function ReadestSync:ensureClient(interactive, callback)
+function ReadestSync:ensureClient(interactive)
+    if self.settings.auth_required then
+        if interactive then SyncAuth:showLoginPrompt(self.settings, self.path) end
+        return nil
+    end
     if not self.settings.access_token or not self.settings.user_id then
         if interactive then
             UIManager:show(InfoMessage:new{
@@ -790,52 +825,10 @@ function ReadestSync:ensureClient(interactive, callback)
                 timeout = 2,
             })
         end
-        callback(nil)
-        return
+        return nil
     end
 
-    SyncAuth:withFreshToken(self.settings, self.path, function(ok, err)
-        if not ok then
-            logger.dbg("ReadestSync: token refresh failed, skipping sync:", err)
-            -- A network-level refresh failure right after WiFi (re)connects is
-            -- common: isOnline() reports true (NCSI DNS resolves) before the
-            -- route to the backend is usable. Retry the pull with backoff so
-            -- the refresh lands once the connection settles. _refresh_retries
-            -- caps total attempts (a genuinely revoked token stops quickly);
-            -- _refresh_retry_scheduled ensures the three concurrent pulls
-            -- (config/notes/stats) schedule only one retry per round. Both are
-            -- reset on each new pull cycle (onResume, onReaderReady,
-            -- onNetworkConnected).
-            if not interactive
-                    and (self._refresh_retries or 0) < REFRESH_RETRY_MAX
-                    and not self._refresh_retry_scheduled then
-                self._refresh_retry_scheduled = true
-                self._refresh_retries = (self._refresh_retries or 0) + 1
-                local delay = math.min(
-                    REFRESH_RETRY_STEP * self._refresh_retries, REFRESH_RETRY_MAX_DELAY)
-                UIManager:scheduleIn(delay, function()
-                    self._refresh_retry_scheduled = false
-                    self:scheduleBackgroundPull(0)
-                end)
-            end
-            callback(nil)
-            return
-        end
-        self._refresh_retries = 0
-
-        local client = SyncAuth:getReadestSyncClient(self.settings, self.path)
-        if not client then
-            if interactive then
-                UIManager:show(InfoMessage:new{
-                    text = _("Please configure Readest settings first"),
-                    timeout = 3,
-                })
-            end
-            callback(nil)
-            return
-        end
-        callback(client)
-    end)
+    return SyncAuth:getAuthenticatedClient(self.settings, self.path)
 end
 
 function ReadestSync:getBookIdentifiers()
@@ -920,12 +913,17 @@ end
 
 -- ── Config sync ────────────────────────────────────────────────────
 
--- force=true bypasses the inter-push debounce. Used on document close so the
--- final reading position always reaches the server, even if a page-turn push
--- fired less than API_CALL_DEBOUNCE_DELAY seconds earlier.
-function ReadestSync:pushBookConfig(interactive, force)
+function ReadestSync:pushBookConfig(interactive, closing, retrying)
     local now = os.time()
-    if not interactive and not force and now - self.last_sync_timestamp <= API_CALL_DEBOUNCE_DELAY then
+    if now < self.last_sync_timestamp then self.last_sync_timestamp = 0 end
+    if not interactive and not closing and not retrying and now - self.last_sync_timestamp <= API_CALL_DEBOUNCE_DELAY then
+        if self.delayed_push_task then UIManager:unschedule(self.delayed_push_task) end
+        self.delayed_push_task = function()
+            self.delayed_push_task = nil
+            self:pushBookConfig(false)
+        end
+        UIManager:scheduleIn(API_CALL_DEBOUNCE_DELAY - (now - self.last_sync_timestamp) + 1,
+            self.delayed_push_task)
         return
     end
 
@@ -933,12 +931,26 @@ function ReadestSync:pushBookConfig(interactive, force)
         return
     end
 
-    self:ensureClient(interactive, function(client)
-        if not client then return end
-        self.last_sync_timestamp = SyncConfig:push(
-            self.ui, self.settings, client, interactive, self.last_sync_timestamp
-        )
-    end)
+    local client = self:ensureClient(interactive)
+    if not client then return end
+
+    local document = self.ui.document
+    self.last_sync_timestamp = SyncConfig:push(
+        self.ui, self.settings, client, interactive, self.last_sync_timestamp,
+        function(success)
+            if self.ui.document ~= document then return end
+            self.progress_pending = not success or nil
+            if not success and not interactive and not closing and not retrying
+                    and self.settings.auto_sync and self.settings.access_token and not self.delayed_push_task then
+                self.delayed_push_task = function()
+                    self.delayed_push_task = nil
+                    self:pushBookConfig(false, false, true)
+                end
+                UIManager:scheduleIn(15, self.delayed_push_task)
+            end
+        end,
+        self:getLibraryStore()
+    )
 end
 
 function ReadestSync:pullBookConfig(interactive)
@@ -949,16 +961,10 @@ function ReadestSync:pullBookConfig(interactive)
         return
     end
 
-    self:ensureClient(interactive, function(client)
-        if not client then return end
-        SyncConfig:pull(
-            self.ui, self.settings, client, book_hash, meta_hash, interactive,
-            -- Only an explicit user-initiated pull may clear the session on
-            -- 401/403; a background auto-sync hitting a transient auth error
-            -- must not silently log the user out.
-            interactive and function() SyncAuth:logout(self.settings, self.path) end or nil
-        )
-    end)
+    local client = self:ensureClient(interactive)
+    if not client then return end
+
+    SyncConfig:pull(self.ui, self.settings, client, book_hash, meta_hash, interactive)
 end
 
 -- ── Reading statistics sync ────────────────────────────────────────
@@ -968,13 +974,12 @@ function ReadestSync:pushBookStats(interactive)
     if interactive and NetworkMgr:willRerunWhenOnline(function() self:pushBookStats(interactive) end) then
         return
     end
-    self:ensureClient(interactive, function(client)
-        if not client then
-            logger.dbg("ReadestStats pushBookStats: no client (not signed in / offline); skipping")
-            return
-        end
-        SyncStats:push(self.settings, client, interactive)
-    end)
+    local client = self:ensureClient(interactive)
+    if not client then
+        logger.dbg("ReadestStats pushBookStats: no client (not signed in / offline); skipping")
+        return
+    end
+    SyncStats:push(self.settings, client, interactive)
 end
 
 function ReadestSync:pullBookStats(interactive)
@@ -982,16 +987,12 @@ function ReadestSync:pullBookStats(interactive)
     if self:willRerunPullWhenOnline(interactive, function() self:pullBookStats(interactive) end) then
         return
     end
-    self:ensureClient(interactive, function(client)
-        if not client then
-            logger.dbg("ReadestStats pullBookStats: no client (not signed in / offline); skipping")
-            return
-        end
-        SyncStats:pull(self.settings, client, interactive,
-            -- Interactive-only logout: see pullBookConfig.
-            interactive and function() SyncAuth:logout(self.settings, self.path) end or nil,
-            self.ui)
-    end)
+    local client = self:ensureClient(interactive)
+    if not client then
+        logger.dbg("ReadestStats pullBookStats: no client (not signed in / offline); skipping")
+        return
+    end
+    SyncStats:pull(self.settings, client, interactive, self.ui)
 end
 
 -- ── Annotation sync ────────────────────────────────────────────────
@@ -1001,10 +1002,10 @@ function ReadestSync:pushBookNotes(interactive, full_sync)
         return
     end
 
-    self:ensureClient(interactive, function(client)
-        if not client then return end
-        SyncAnnotations:push(self.ui, self.settings, client, interactive, full_sync)
-    end)
+    local client = self:ensureClient(interactive)
+    if not client then return end
+
+    SyncAnnotations:push(self.ui, self.settings, client, interactive, full_sync)
 end
 
 function ReadestSync:pullBookNotes(interactive, full_sync)
@@ -1015,12 +1016,12 @@ function ReadestSync:pullBookNotes(interactive, full_sync)
         return
     end
 
-    self:ensureClient(interactive, function(client)
-        if not client then return end
-        SyncAnnotations:pull(
-            self.ui, self.settings, client, book_hash, meta_hash, self.dialog, interactive, full_sync
-        )
-    end)
+    local client = self:ensureClient(interactive)
+    if not client then return end
+
+    SyncAnnotations:pull(
+        self.ui, self.settings, client, book_hash, meta_hash, self.dialog, interactive, full_sync
+    )
 end
 
 function ReadestSync:fullSyncBookNotes()
@@ -1072,6 +1073,7 @@ function ReadestSync:openLibrary()
         settings  = self.settings,
         sync_path = self.path,
         sync_auth = SyncAuth,
+        ui        = self.ui,
     })
 end
 
@@ -1166,8 +1168,8 @@ function ReadestSync:syncBooksLibrary(mode, interactive)
             UIManager:show(InfoMessage:new{
                 text = success
                     and _("Books synced")
-                    or _("Books sync failed"),
-                timeout = 2,
+                    or SyncError.withDetail(_("Books sync failed"), msg, status),
+                timeout = success and 2 or 5,
             })
         end
         -- If the Library widget is open, refresh it so newly-pulled rows show
@@ -1200,13 +1202,14 @@ function ReadestSync:pushOpenBook(interactive)
         sync_auth = SyncAuth,
         sync_path = self.path,
         settings  = self.settings,
-    }, function(success, _msg, status)
+    }, function(success, msg, status)
         logger.info("ReadestSync pushOpenBook done: success=" .. tostring(success)
-            .. " status=" .. tostring(status))
+            .. " status=" .. tostring(status) .. " msg=" .. tostring(msg))
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = success and _("Books synced") or _("Books sync failed"),
-                timeout = 2,
+                text = success and _("Books synced")
+                    or SyncError.withDetail(_("Books sync failed"), msg, status),
+                timeout = success and 2 or 5,
             })
         end
     end)
@@ -1217,7 +1220,6 @@ function ReadestSync:onCloseDocument()
         return
     end
     local function push()
-        -- force: bypass the push debounce so the final position always goes out.
         self:pushBookConfig(false, true)
         self:pushBookNotes(false)
         self:pushBookStats(false)
@@ -1252,6 +1254,7 @@ function ReadestSync:onPageUpdate(page)
             UIManager:unschedule(self.delayed_push_task)
         end
         self.delayed_push_task = function()
+            self.delayed_push_task = nil
             self:pushBookConfig(false)
         end
         UIManager:scheduleIn(5, self.delayed_push_task)
@@ -1273,18 +1276,17 @@ function ReadestSync:onResume()
     -- unconditionally so a real suspend/resume cycle always ends up in sync
     -- with the localsend_enabled setting.
     if self.localsend and self.settings.localsend_enabled and NetworkMgr:isConnected() then
-        self.localsend:startService()
+        self.localsend:startService(true)
     end
     if not (self.settings.auto_sync and self.settings.access_token and self.ui.document) then
         return
     end
     local now = os.time()
-    if now - (self.last_resume_sync_timestamp or 0) <= API_CALL_DEBOUNCE_DELAY then
+    if now >= (self.last_resume_sync_timestamp or 0)
+            and now - (self.last_resume_sync_timestamp or 0) <= API_CALL_DEBOUNCE_DELAY then
         return
     end
     self.last_resume_sync_timestamp = now
-    self._refresh_retries = 0
-    self._refresh_retry_scheduled = false
     self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
 end
 
@@ -1306,7 +1308,10 @@ end
 
 function ReadestSync:onNetworkConnected()
     if self.settings.localsend_enabled then
-        self.localsend:startService()
+        self.localsend:startService(true)
+    end
+    if self.progress_pending and self.settings.auto_sync and self.settings.access_token and self.ui.document then
+        self:pushBookConfig(false)
     end
     -- A background pull (open / wake) was skipped while offline, see
     -- willRerunPullWhenOnline. Now that the device is online, run it.
@@ -1317,8 +1322,6 @@ function ReadestSync:onNetworkConnected()
         return
     end
     self.pull_pending_offline = nil
-    self._refresh_retries = 0
-    self._refresh_retry_scheduled = false
     self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
 end
 
@@ -1342,6 +1345,7 @@ function ReadestSync:onCloseWidget()
     -- A skipped pull belongs to the document that was open at the time; the
     -- next open pulls on its own, so don't carry the flag across books.
     self.pull_pending_offline = nil
+    self.progress_pending = nil
     -- The LocalSend poll belongs to the singleton service, not to this
     -- plugin instance, and its closure captures the singleton (which
     -- survives context switches). Tearing it down here raced the next
@@ -1350,10 +1354,13 @@ function ReadestSync:onCloseWidget()
     -- only when the service does (stopService).
 end
 
+-- Fork: point the plugin at a self-hosted Readest server. "Discover" reads
+-- the server's published client config; "Manual" edits the URLs directly.
 function ReadestSync:showServerSettings()
     local InputDialog = require("ui/widget/inputdialog")
     local MultiInputDialog = require("ui/widget/multiinputdialog")
     local socketutil = require("socketutil")
+    local util = require("util")
 
     -- ── Manual entry: all fields at once ──────────────────────────
     local function showManualDialog()
@@ -1446,7 +1453,7 @@ function ReadestSync:showServerSettings()
 
         socketutil:set_timeout(5, 10)
         local config, last_err
-        for _, path in ipairs(DISCOVER_PATHS) do
+        for _i, path in ipairs(DISCOVER_PATHS) do
             local body = {}
             local res, code = http.request{
                 url     = server_url .. path,
@@ -1526,7 +1533,6 @@ function ReadestSync:showServerSettings()
                                 timeout = 3,
                             })
                         else
-                            local ConfirmBox = require("ui/widget/confirmbox")
                             UIManager:show(ConfirmBox:new{
                                 text = T(_("Discovery failed: %1\n\nEnter server URLs manually?"), err or ""),
                                 ok_text = _("Manual"),

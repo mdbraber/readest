@@ -4,6 +4,23 @@ import { getRuntimeConfig } from '@/services/runtimeConfig';
 
 const decodeRequiredBase64 = (value: string | undefined) => (value ? atob(value) : '');
 
+// supabase-js persists the session under a key derived from the URL's first
+// host label. Readest Cloud keeps the key from its original host so moving the
+// client to another of its hosts doesn't sign everyone out.
+const READEST_CLOUD_HOSTS = [
+  'readest.supabase.co',
+  'vbsyxfusjjqdxkjqlysc.supabase.co',
+  'auth.readest.com',
+];
+
+const isReadestCloudHost = (url: string) => {
+  try {
+    return READEST_CLOUD_HOSTS.includes(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+};
+
 const getSupabasePublicConfig = () => {
   const runtimeConfig = getRuntimeConfig();
   return {
@@ -27,7 +44,13 @@ export const getSupabaseClient = () => {
   const { supabaseUrl, supabaseAnonKey } = getSupabasePublicConfig();
   const cacheKey = `${supabaseUrl}\n${supabaseAnonKey}`;
   if (!cachedPublicClient || cachedPublicClientKey !== cacheKey) {
-    cachedPublicClient = createClient(supabaseUrl, supabaseAnonKey);
+    cachedPublicClient = createClient(
+      supabaseUrl,
+      supabaseAnonKey,
+      isReadestCloudHost(supabaseUrl)
+        ? { auth: { storageKey: 'sb-readest-auth-token' } }
+        : undefined,
+    );
     cachedPublicClientKey = cacheKey;
   }
   return cachedPublicClient;

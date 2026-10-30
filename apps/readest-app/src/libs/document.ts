@@ -1,6 +1,8 @@
 import { BookFormat } from '@/types/book';
 import { Collection, Contributor, Identifier, LanguageMap } from '@/utils/book';
 import { configureZip } from '@/utils/zip';
+import { getOSPlatform } from '@/utils/misc';
+import { installPDFImageShrink } from '@/libs/pdfImageShrink';
 import { stripDuplicateMarker } from '@/utils/path';
 import type { WidePagesOptions } from '@/utils/spread';
 import * as epubcfi from 'foliate-js/epubcfi.js';
@@ -109,7 +111,12 @@ export type BookMetadata = {
   absMediaType?: 'podcast' | 'ebook';
   absEpisodeCount?: number;
   absDuration?: number;
+  // The partial MD5 of an ABS ebook's file, which KOReader uses as the
+  // book's id; the hash comes from the abs:// path instead (#7088).
+  absFileHash?: string;
 };
+
+export type BookMediaSource = { blob: Blob } | { path: string; start: number; end: number };
 
 export interface BookDoc {
   metadata: BookMetadata;
@@ -126,6 +133,8 @@ export interface BookDoc {
   splitTOCHref(href: string): Array<string | number>;
   isExternal?(href: string): boolean;
   getCover(): Promise<Blob | null>;
+  // Present on PDF: renders a page to a JPEG whose longer edge is `maxSize` px.
+  getPageThumbnail?(index: number, maxSize: number): Promise<Blob | null>;
   // Present on formats that carry a real spine (EPUB); absent for the ones
   // foliate-js gives synthetic per-index CFIs. Mirrors `view.resolveCFI`.
   resolveCFI?(cfi: string): { index: number; anchor?: (doc: Document) => Range | number } | null;
@@ -139,6 +148,11 @@ export interface BookDoc {
   // manifest items.
   loadText?(href: string): Promise<string | null>;
   loadBlob?(href: string): Promise<Blob>;
+  // Where a stored (uncompressed) entry's bytes lie in the book file, so a
+  // large media entry can be played in place instead of copied out whole:
+  // a slice of the file, or its byte window [start, end) on disk. Null for a
+  // compressed entry or a file that can't be sliced lazily.
+  getMediaSource?(href: string, type: string): Promise<BookMediaSource | null>;
   // EPUB 3 `media:*` package metadata, used to name the narrator.
   media?: { narrator?: string; duration?: number };
 }
@@ -207,21 +221,32 @@ type PDFJSGlobal = {
   GlobalWorkerOptions: { workerSrc: string };
 };
 
-let compatPDFWorkerURL: string | undefined;
+let pdfWorkerURL: string | undefined;
+
+// Matches the canvasMaxAreaInBytes cap foliate-js passes on mobile WebViews.
+const PDF_MAX_IMAGE_PIXELS = 4 * 2048 * 1536;
+
+// iPadOS reports a desktop ("Macintosh") user agent; touch points give it away.
+const isMobileWebView = () =>
+  ['ios', 'android'].includes(getOSPlatform()) ||
+  (navigator.userAgent.includes('Macintosh') && navigator.maxTouchPoints > 1);
 
 async function configurePDFWorker() {
-  if (typeof ArrayBuffer.prototype.transferToFixedLength === 'function') return;
-
   // PDF.js 6 uses transferToFixedLength inside its worker, but WebKit 16 does
   // not provide it. PDF.js swallows the resulting worker error and renders an
   // empty operator list, leaving both the cover and every page blank (#6015).
+  const needsTransferPolyfill = typeof ArrayBuffer.prototype.transferToFixedLength !== 'function';
+  // Huge scanned pages would otherwise be decoded to full-size bitmaps that
+  // get the WebKit GPU process killed on iOS (#6521).
+  const shrinkImages = isMobileWebView();
+  if (!needsTransferPolyfill && !shrinkImages) return;
+
   await import('@pdfjs/pdf.min.mjs');
   const { pdfjsLib } = globalThis as typeof globalThis & { pdfjsLib: PDFJSGlobal };
   const workerURL = new URL('/vendor/pdfjs/pdf.worker.min.mjs', location.href).href;
-  compatPDFWorkerURL ??= URL.createObjectURL(
-    new Blob(
-      [
-        `if (!ArrayBuffer.prototype.transferToFixedLength) {
+  const prelude = [
+    needsTransferPolyfill
+      ? `if (!ArrayBuffer.prototype.transferToFixedLength) {
   Object.defineProperty(ArrayBuffer.prototype, 'transferToFixedLength', {
     configurable: true,
     writable: true,
@@ -233,15 +258,58 @@ async function configurePDFWorker() {
       return result;
     },
   });
-}
+}`
+      : '',
+    shrinkImages ? `(${installPDFImageShrink.toString()})(${PDF_MAX_IMAGE_PIXELS});` : '',
+  ];
+  pdfWorkerURL ??= URL.createObjectURL(
+    new Blob(
+      [
+        `${prelude.join('\n')}
 const { WorkerMessageHandler } = await import(${JSON.stringify(workerURL)});
 export { WorkerMessageHandler };`,
       ],
       { type: 'text/javascript' },
     ),
   );
-  pdfjsLib.GlobalWorkerOptions.workerSrc = compatPDFWorkerURL;
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerURL;
 }
+
+// Read the ZIP central directory, resolving entry metadata. Kept standalone
+// so the read can be started BEFORE the (slower) Rust prefetch RPC and the
+// two overlap instead of serializing in front of EPUB.init().
+type Entry = import('@zip.js/zip.js').Entry;
+
+async function openZipEntries(file: File): Promise<Entry[]> {
+  await configureZip();
+  const { ZipReader, BlobReader } = await import('@zip.js/zip.js');
+  const reader = new ZipReader(new BlobReader(file));
+  return reader.getEntries();
+}
+
+const COMIC_IMAGE_EXTS = [
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.bmp',
+  '.webp',
+  '.svg',
+  '.jxl',
+  '.avif',
+];
+
+// A plain .zip of images is a comic without the .cbz name (issue #7038).
+// Directories, macOS resource forks, dotfiles and ComicInfo.xml don't count.
+const isImageArchive = (entries: { filename: string; directory?: boolean }[]) => {
+  const files = entries
+    .filter((e) => !e.directory && !e.filename.startsWith('__MACOSX/'))
+    .map((e) => e.filename.split('/').pop()!.toLowerCase())
+    .filter((name) => name && !name.startsWith('.') && name !== 'comicinfo.xml');
+  return (
+    files.length > 0 && files.every((name) => COMIC_IMAGE_EXTS.some((ext) => name.endsWith(ext)))
+  );
+};
 
 export class DocumentLoader {
   private file: File;
@@ -302,10 +370,13 @@ export class DocumentLoader {
     );
   }
 
-  private async makeZipLoader(prefetch?: {
-    textCache?: Map<string, string>;
-    sizes?: Map<string, number>;
-  }) {
+  private async makeZipLoader(
+    entriesPromise: Promise<Entry[]> | null,
+    prefetch?: {
+      textCache?: Map<string, string>;
+      sizes?: Map<string, number>;
+    },
+  ) {
     const getComment = async (): Promise<string | null> => {
       const EOCD_SIGNATURE = [0x50, 0x4b, 0x05, 0x06];
       const maxEOCDSearch = 1024 * 64;
@@ -331,11 +402,11 @@ export class DocumentLoader {
       return null;
     };
 
-    await configureZip();
-    const { ZipReader, BlobReader, TextWriter, BlobWriter } = await import('@zip.js/zip.js');
-    type Entry = import('@zip.js/zip.js').Entry;
-    const reader = new ZipReader(new BlobReader(this.file));
-    const entries = await reader.getEntries();
+    const { TextWriter, BlobWriter } = await import('@zip.js/zip.js');
+    // The central-directory read may already be in flight (started by the
+    // caller before the Rust prefetch, see open()); fall back to starting
+    // it here for formats that never prefetch (CBZ/FBZ).
+    const entries = await (entriesPromise ?? openZipEntries(this.file));
     const map = new Map(entries.map((entry) => [entry.filename, entry]));
     const lowercaseMap = new Map<string, Entry | null>();
     for (const entry of entries) {
@@ -361,6 +432,25 @@ export class DocumentLoader {
     const loadBlob = load((entry: Entry, type?: string) =>
       !entry.directory ? entry.getData(new BlobWriter(type!)) : null,
     );
+
+    // A stored entry's data follows its local header, whose name and extra
+    // field lengths can differ from the central directory's copy.
+    const getMediaSource = async (name: string, type: string): Promise<BookMediaSource | null> => {
+      const entry = getEntry(name);
+      if (!entry || entry.directory || entry.encrypted || entry.compressionMethod !== 0) {
+        return null;
+      }
+      const header = new DataView(
+        await this.file.slice(entry.offset, entry.offset + 30).arrayBuffer(),
+      );
+      if (header.byteLength < 30 || header.getUint32(0, true) !== 0x04034b50) return null;
+      const start = entry.offset + 30 + header.getUint16(26, true) + header.getUint16(28, true);
+      const end = start + entry.uncompressedSize;
+      // A plain File slices lazily; NativeFile and RemoteFile read the slice
+      // into memory, so for them the app plays the entry from disk.
+      if (!('open' in this.file)) return { blob: this.file.slice(start, end, type) };
+      return this.nativeFilePath ? { path: this.nativeFilePath, start, end } : null;
+    };
 
     // Prefetch fast-path: foliate-js's EPUB.init() reads container.xml,
     // the OPF, the EPUB3 nav and (if present) the NCX via this very
@@ -419,7 +509,15 @@ export class DocumentLoader {
       ? (name: string) => sizesOverride.get(name) ?? getEntry(name)?.uncompressedSize ?? 0
       : (name: string) => getEntry(name)?.uncompressedSize ?? 0;
 
-    return { entries, loadText, loadBlob, getSize, getComment, sha1: undefined };
+    return {
+      entries,
+      loadText,
+      loadBlob,
+      getMediaSource,
+      getSize,
+      getComment,
+      sha1: undefined,
+    };
   }
 
   /**
@@ -478,7 +576,9 @@ export class DocumentLoader {
     return (
       this.file.type.startsWith('text/html') ||
       name.endsWith(`.${EXTS.HTML}`) ||
-      name.endsWith('.htm')
+      name.endsWith('.htm') ||
+      name.endsWith('.mhtml') ||
+      name.endsWith('.mht')
     );
   }
 
@@ -518,6 +618,16 @@ export class DocumentLoader {
         // for them. We probe `isEPUBLike()` (= isZip but not CBZ/FBZ)
         // so the prefetch RPC only fires when it can actually be used.
         const isEPUBLike = !this.isCBZ() && !this.isFBZ();
+        // The central-directory read has no data dependency on the Rust
+        // prefetch (which only feeds loadText's textCache/sizes), so start
+        // it first and let the two overlap. On Android a multi-MB central
+        // directory means N chunked scheme round trips, all of which used
+        // to sit in front of EPUB.init().
+        const entriesPromise = isEPUBLike ? openZipEntries(this.file) : null;
+        // Avoid an unhandled rejection while the Rust prefetch below is still
+        // awaited; the rejection still surfaces via the await in makeZipLoader
+        // and the catch in open().
+        entriesPromise?.catch(() => undefined);
         let prefetch: { textCache: Map<string, string>; sizes: Map<string, number> } | undefined;
         if (isEPUBLike && this.nativeFilePath) {
           const { tryNativePrefetchEpub } = await import('@/utils/tauriEpubBridge');
@@ -526,10 +636,10 @@ export class DocumentLoader {
             prefetch = { textCache: native.textCache, sizes: native.sizes };
           }
         }
-        const loader = await this.makeZipLoader(prefetch);
+        const loader = await this.makeZipLoader(entriesPromise, prefetch);
         const { entries } = loader;
 
-        if (this.isCBZ()) {
+        if (this.isCBZ() || (!this.isFBZ() && isImageArchive(entries))) {
           const { makeComicBook } = await import('foliate-js/comic-book.js');
           if (this.widePages) {
             const { measureWidePages, trackWidePages } = await import('@/utils/spread');
@@ -552,7 +662,9 @@ export class DocumentLoader {
           format = 'FBZ';
         } else {
           const { EPUB } = await import('foliate-js/epub.js');
-          book = await new EPUB(loader).init();
+          book = Object.assign(await new EPUB(loader).init(), {
+            getMediaSource: loader.getMediaSource,
+          });
           format = 'EPUB';
         }
       } else if (await this.isPDF()) {
