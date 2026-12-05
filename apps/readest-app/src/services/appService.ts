@@ -277,8 +277,10 @@ export abstract class BaseAppService implements AppService {
     return {
       fs: this.fs,
       isMobile: this.isMobile,
+      isDesktopApp: this.isDesktopApp,
       isEink: this.isEink,
       isAppDataSandbox: this.isAppDataSandbox,
+      isIOSApp: this.isIOSApp,
     };
   }
 
@@ -588,6 +590,10 @@ export abstract class BaseAppService implements AppService {
     return BookSvc.refreshBookMetadata(this.fs, book);
   }
 
+  async extractBookCover(book: Book): Promise<Blob | null> {
+    return BookSvc.extractBookCover(this.fs, book);
+  }
+
   async isBookAvailable(book: Book): Promise<boolean> {
     return BookSvc.isBookAvailable(this.fs, book);
   }
@@ -654,6 +660,10 @@ export abstract class BaseAppService implements AppService {
     // cover sources and do not have the Tauri thumbnail worker.
   }
 
+  getCoverThumbnailUrl(_book: Book): string | null {
+    return null;
+  }
+
   // Prompt for storage permission at most once per session (see saveLibraryBooks).
   private storagePermissionRequested = false;
 
@@ -668,7 +678,8 @@ export abstract class BaseAppService implements AppService {
       // the same flow used at import time and retry once. Only prompt once per
       // session so background saves don't repeatedly yank the user to system
       // settings; after that a still-denied save is logged, not crashed —
-      // the user was already shown the All Files Access screen.
+      // the user was already shown the All Files Access screen. Callers that
+      // need a completed write can opt in to receiving that failure.
       if (!this.isAndroidApp || !isStoragePermissionError(error)) {
         throw error;
       }
@@ -678,6 +689,7 @@ export abstract class BaseAppService implements AppService {
           return await LibrarySvc.saveLibraryBooks(this.fs, books, options);
         }
       }
+      if (options?.throwOnFailure) throw error;
       console.warn('[library] not saved: storage permission not granted', error);
     }
   }

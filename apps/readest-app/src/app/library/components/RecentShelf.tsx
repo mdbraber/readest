@@ -92,10 +92,7 @@ const RecentSlide: React.FC<RecentSlideProps> = ({
   // Pointer-based tap, exactly like the grid (`BookItem` stops click
   // propagation). A swipe-to-scroll moves past useLongPress's moveThreshold and
   // cancels the tap, so horizontal scrolling never opens a book.
-  const { pressing, handlers } = useLongPress(
-    { onTap: handleActivate, onLongPress: handleSelect },
-    [book, isSelectMode, onOpenBook, toggleSelection, handleSetSelectMode],
-  );
+  const { pressing, handlers } = useLongPress({ onTap: handleActivate, onLongPress: handleSelect });
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -266,7 +263,7 @@ const RecentShelf: React.FC<RecentShelfProps> = ({
           >
             <MdChevronLeft
               size={20}
-              className='text-base-content/60 hover:text-base-content/80 rtl:rotate-180'
+              className='text-base-content/60 hover:text-base-content/80 rtl:-scale-x-100'
             />
           </button>
         )}
@@ -280,7 +277,7 @@ const RecentShelf: React.FC<RecentShelfProps> = ({
           >
             <MdChevronRight
               size={20}
-              className='text-base-content/60 hover:text-base-content/80 rtl:rotate-180'
+              className='text-base-content/60 hover:text-base-content/80 rtl:-scale-x-100'
             />
           </button>
         )}

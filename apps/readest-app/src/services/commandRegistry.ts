@@ -1,6 +1,6 @@
 import { Fzf, FzfResultItem, byLengthAsc } from 'fzf';
 import { SettingsPanelType } from '@/components/settings/SettingsDialog';
-import { RiFontSize, RiDashboardLine, RiTranslate, RiShareLine } from 'react-icons/ri';
+import { RiFontSize, RiDashboardLine, RiTranslate2, RiShareLine } from 'react-icons/ri';
 import { VscSymbolColor } from 'react-icons/vsc';
 import { LiaHandPointerSolid } from 'react-icons/lia';
 import { IoAccessibilityOutline } from 'react-icons/io5';
@@ -152,7 +152,7 @@ const panelIcons: Record<SettingsPanelType, IconType> = {
   Theme: VscSymbolColor,
   Control: LiaHandPointerSolid,
   TTS: PiSpeakerHigh,
-  Language: RiTranslate,
+  Language: RiTranslate2,
   AI: PiRobot,
   Integrations: RiShareLine,
   Server: MdDns,
@@ -286,6 +286,12 @@ const layoutPanelItems = [
     section: 'Paragraph',
   },
   {
+    id: 'settings.layout.removeBlankLines',
+    labelKey: _('Remove Blank Lines'),
+    keywords: ['blank', 'empty', 'line', 'paragraph', 'spacing', 'br'],
+    section: 'Paragraph',
+  },
+  {
     id: 'settings.layout.pageMargins',
     labelKey: _('Page Margins'),
     keywords: ['page', 'margin', 'edge', 'border'],
@@ -340,6 +346,12 @@ const layoutPanelItems = [
     section: 'Header & Footer',
   },
   {
+    id: 'settings.layout.solidScrolledFooter',
+    labelKey: _('Solid Footer in Scrolled Mode'),
+    keywords: ['footer', 'solid', 'scrolled', 'scroll', 'bottom', 'bar', 'band'],
+    section: 'Header & Footer',
+  },
+  {
     id: 'settings.layout.headerFooterFontSize',
     labelKey: _('Font Size'),
     keywords: ['font', 'size', 'header', 'footer', 'progress', 'page', 'number', 'text'],
@@ -378,6 +390,12 @@ const colorPanelItems = [
     section: 'Theme',
   },
   {
+    id: 'settings.color.transparentImageBackground',
+    labelKey: _('Transparent Image Background'),
+    keywords: ['image', 'white', 'background', 'transparent', 'diagram'],
+    section: 'Theme',
+  },
+  {
     id: 'settings.color.overrideBookColor',
     labelKey: _('Override Book Color'),
     keywords: ['override', 'book', 'color', 'custom'],
@@ -411,6 +429,12 @@ const colorPanelItems = [
     id: 'settings.tts.mediaMetadata',
     labelKey: _('TTS Media Info Update Frequency'),
     keywords: ['tts', 'media', 'metadata', 'bluetooth', 'notification', 'chapter', 'paragraph'],
+    section: 'TTS',
+  },
+  {
+    id: 'settings.tts.voices',
+    labelKey: _('Voice Library'),
+    keywords: ['tts', 'voice', 'preview', 'default', 'language', 'gender', 'read aloud'],
     section: 'TTS',
   },
   {
@@ -490,6 +514,12 @@ const controlPanelItems = [
     section: 'Pagination',
   },
   {
+    id: 'settings.control.imageViewerGesture',
+    labelKey: _('Open Images'),
+    keywords: ['image', 'viewer', 'gallery', 'tap', 'click', 'long', 'press', 'hold'],
+    section: 'Pagination',
+  },
+  {
     id: 'settings.control.showPaginationButtons',
     labelKey: _('Show Page Navigation Buttons'),
     keywords: ['show', 'pagination', 'buttons', 'navigation', 'arrows', 'chevron', 'page', 'turn'],
@@ -535,6 +565,12 @@ const controlPanelItems = [
     section: 'Annotation Tools',
   },
   {
+    id: 'settings.control.copyWithCitation',
+    labelKey: _('Copy with Citation'),
+    keywords: ['copy', 'citation', 'cite', 'reference', 'source', 'quote'],
+    section: 'Annotation Tools',
+  },
+  {
     id: 'settings.control.pagingAnimation',
     labelKey: _('Paging Animation'),
     keywords: ['paging', 'animation', 'transition', 'effect'],
@@ -562,6 +598,12 @@ const controlPanelItems = [
     id: 'settings.control.hideBookshelfPageButtons',
     labelKey: _('Hide Bookshelf Buttons'),
     keywords: ['eink', 'e-ink', 'library', 'bookshelf', 'previous', 'next', 'page', 'buttons'],
+    section: 'Device',
+  },
+  {
+    id: 'settings.control.alwaysShowStatusBar',
+    labelKey: _('Always Show Status Bar'),
+    keywords: ['status', 'bar', 'system', 'clock', 'battery', 'fullscreen'],
     section: 'Device',
   },
   {

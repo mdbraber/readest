@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { Book } from '@/types/book';
 import { getBookWithUpdatedMetadata } from '@/utils/book';
@@ -30,7 +30,11 @@ interface BookDetailModalProps {
   handleBookDeleteCloudBackup?: (book: Book) => void;
   handleBookDeleteLocalCopy?: (book: Book) => void;
   handleBookPurge?: (book: Book) => void;
-  handleBookMetadataUpdate?: (book: Book, updatedMetadata: BookMetadata, tags: string[]) => void;
+  handleBookMetadataUpdate?: (
+    book: Book,
+    updatedMetadata: BookMetadata,
+    tags: string[],
+  ) => void | Promise<void>;
   handleBookOfflineDownload?: (book: Book) => void;
   offlinePremiumLabel?: string;
   onMetadataValueClick?: (type: 'tag' | 'subject', value: string) => void;
@@ -76,6 +80,7 @@ const BookDetailModal: React.FC<BookDetailModalProps> = ({
   // save, so the details view tracks the saved book locally to refresh its
   // cover/title/author immediately (otherwise it shows the stale prop).
   const [displayBook, setDisplayBook] = useState<Book>(book);
+  const bookHashRef = useRef(book.hash);
 
   // Initialize metadata edit hook
   const {
@@ -135,6 +140,7 @@ const BookDetailModal: React.FC<BookDetailModalProps> = ({
   }, [book]);
 
   useEffect(() => {
+    bookHashRef.current = book.hash;
     setDisplayBook(book);
     setBookTags(book.tags ?? []);
   }, [book]);
@@ -164,9 +170,72 @@ const BookDetailModal: React.FC<BookDetailModalProps> = ({
       setBookTags(savedTags);
       // Capture the updated book before handleBookMetadataUpdate clears the
       // temporary cover fields on editedMeta, so the view refreshes its cover.
-      setDisplayBook(getBookWithUpdatedMetadata(book, editedMeta, savedTags));
+      setDisplayBook(getBookWithUpdatedMetadata(displayBook, editedMeta, savedTags));
       handleBookMetadataUpdate(book, editedMeta, savedTags);
       setEditMode(false);
+    }
+  };
+
+  const handleRefreshMetadata = async () => {
+    if (!appService || !handleBookMetadataUpdate || fileSize === null || isLoading) return;
+    setIsLoading(true);
+    try {
+      const refreshed = { ...displayBook };
+      if (!(await appService.refreshBookMetadata(refreshed)) || !refreshed.metadata) {
+        throw new Error('No metadata found in the book file');
+      }
+      const metadata = refreshed.metadata;
+      await handleBookMetadataUpdate(book, { ...metadata }, bookTags);
+      // The modal may have moved to another book while the file was read.
+      if (bookHashRef.current !== book.hash) return;
+      setBookMeta(metadata);
+      setDisplayBook(getBookWithUpdatedMetadata(displayBook, metadata, bookTags));
+    } catch (error) {
+      console.error('Failed to refresh metadata:', error);
+      eventDispatcher.dispatch('toast', {
+        type: 'error',
+        message: _('Failed to refresh metadata'),
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRefreshCover = async () => {
+    if (!appService || !handleBookMetadataUpdate || !bookMeta || fileSize === null || isLoading)
+      return;
+    setIsLoading(true);
+    try {
+      const cover = await appService.extractBookCover(displayBook);
+      if (!cover) throw new Error('No cover found in the book file');
+      // Pass the cover to the save the way the edit view passes a picked one.
+      let coverFields: Partial<BookMetadata>;
+      if (appService.appPlatform === 'tauri') {
+        const filename = `cover-refresh-${crypto.randomUUID()}`;
+        await appService.writeFile(filename, 'Cache', await cover.arrayBuffer());
+        const filePath = await appService.resolveFilePath(filename, 'Cache');
+        const imageUrl = await appService.getImageURL(filePath);
+        coverFields = { coverImageUrl: imageUrl, coverImageFile: filePath };
+      } else {
+        const blobUrl = URL.createObjectURL(cover);
+        coverFields = { coverImageUrl: blobUrl, coverImageBlobUrl: blobUrl };
+      }
+      const metadata = { ...bookMeta, ...coverFields };
+      // The save clears the cover fields on `metadata`, so the view keeps a copy.
+      const updatedBook = getBookWithUpdatedMetadata(displayBook, { ...metadata }, bookTags);
+      await handleBookMetadataUpdate(book, metadata, bookTags);
+      if (bookHashRef.current !== book.hash) return;
+      // Edit starts from the saved metadata, not a cover edit from before the refresh.
+      setBookMeta(metadata);
+      setDisplayBook(updatedBook);
+    } catch (error) {
+      console.error('Failed to refresh cover:', error);
+      eventDispatcher.dispatch('toast', {
+        type: 'error',
+        message: _('Failed to refresh cover'),
+      });
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -285,6 +354,16 @@ const BookDetailModal: React.FC<BookDetailModalProps> = ({
                 fileSize={fileSize}
                 shareEnabled={shareEnabled}
                 onEdit={handleBookMetadataUpdate ? handleEditMetadata : undefined}
+                onRefreshMetadata={
+                  handleBookMetadataUpdate && appService && !isLoading
+                    ? handleRefreshMetadata
+                    : undefined
+                }
+                onRefreshCover={
+                  handleBookMetadataUpdate && appService && bookMeta && !isLoading
+                    ? handleRefreshCover
+                    : undefined
+                }
                 onDelete={handleBookDelete ? handleDelete : undefined}
                 onDeleteCloudBackup={
                   handleBookDeleteCloudBackup ? handleDeleteCloudBackup : undefined

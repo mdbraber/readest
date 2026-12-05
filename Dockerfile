@@ -60,7 +60,7 @@ WORKDIR /app/apps/readest-app
 ENV NODE_OPTIONS="--max-old-space-size=6144"
 # Baked into next.config.mjs (proxyClientMaxBodySize) at build time.
 ENV SELF_HOSTED=true
-RUN pnpm build-web && rm -rf .next/cache node_modules/.cache /app/.git && find . -name "*.map" -delete
+RUN pnpm patch-build-webpack && pnpm build-web && rm -rf .next/cache node_modules/.cache /app/.git && find . -name "*.map" -delete
 
 FROM docker.io/library/node:24-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS production-stage
 ENV PNPM_HOME="/pnpm"

@@ -74,8 +74,11 @@ const authHeaders = (service: CustomTTSService): Record<string, string> =>
   service.apiKey ? { Authorization: `Bearer ${service.apiKey}` } : {};
 
 interface ListedVoice {
+  /** The voice sent to the service. */
   name: string;
   lang?: string;
+  /** What the picker shows, when the service names the voice apart from its id. */
+  label?: string;
 }
 
 // Kokoro names a voice by language and gender (`zf_xiaobei`: Mandarin, female).
@@ -91,13 +94,19 @@ const KOKORO_LANGS: Record<string, string> = {
   z: 'zh-CN',
 };
 
+// A Kokoro name's gender letter; other services do not say.
+const voiceGender = ({ name }: ListedVoice): TTSVoice['gender'] => {
+  const letter = name.match(/^[a-z]([fm])_/)?.[1];
+  return letter ? (letter === 'f' ? 'female' : 'male') : undefined;
+};
+
 // A voice's language: the one the service states, else the one a Kokoro name
 // carries, else any (OpenAI's voices speak every language).
 const voiceLang = ({ name, lang }: ListedVoice): string =>
   lang ?? (/^[a-z][fm]_/.test(name) ? KOKORO_LANGS[name[0]!] : undefined) ?? MULTILINGUAL_LANG;
 
 // `{ voices: [...] }` of names (Kokoro-FastAPI) or of `{ id, name, lang }`
-// objects (`language` also read).
+// objects (`language` also read). An object's id is spoken with, its name shown.
 const parseVoiceList = (body: unknown): ListedVoice[] => {
   const list = (body as { voices?: unknown } | null)?.voices;
   if (!Array.isArray(list)) return [];
@@ -107,17 +116,18 @@ const parseVoiceList = (body: unknown): ListedVoice[] => {
     const voice = typeof id === 'string' ? id : typeof name === 'string' ? name : null;
     if (!voice) return [];
     const stated = typeof lang === 'string' ? lang : typeof language === 'string' ? language : '';
-    return [stated ? { name: voice, lang: stated } : { name: voice }];
+    const label = typeof name === 'string' && name.trim() ? name.trim() : undefined;
+    return [{ name: voice, ...(stated && { lang: stated }), ...(label && { label }) }];
   });
 };
 
-// The voices a service offers: the names typed for it, else GET
-// {baseUrl}/audio/voices. OpenAI itself has no such endpoint, so a service that
-// lists nothing gets its standard voices.
-const fetchServiceVoices = async (service: CustomTTSService): Promise<ListedVoice[]> => {
-  const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
-  if (typed?.length) return typed.map((name) => ({ name }));
-  if (isMiMoService(service)) return MIMO_VOICES;
+const STANDARD_VOICES: ListedVoice[] = OPENAI_TTS_VOICES.map((name) => ({ name }));
+
+// GET {baseUrl}/audio/voices. OpenAI itself has no such endpoint, so a service
+// without one (404, 405) or that answers without a list gets its standard
+// voices. Null when the request failed (timed out, unreachable, busy, rate
+// limited, not JSON): the list is unknown.
+const requestVoiceList = async (service: CustomTTSService): Promise<ListedVoice[] | null> => {
   // A timer rather than AbortSignal.timeout: tauriFetch rejects unhandled when
   // a finished request is aborted.
   const controller = new AbortController();
@@ -127,14 +137,43 @@ const fetchServiceVoices = async (service: CustomTTSService): Promise<ListedVoic
       headers: authHeaders(service),
       signal: controller.signal,
     });
-    const voices = res.ok ? parseVoiceList(await res.json()) : [];
-    if (voices.length) return voices;
+    if (!res.ok) return res.status === 404 || res.status === 405 ? STANDARD_VOICES : null;
+    const voices = parseVoiceList(await res.json());
+    return voices.length ? voices : STANDARD_VOICES;
   } catch {
-    // Unreachable or not JSON: fall through to the standard voices.
+    return null;
   } finally {
     clearTimeout(timer);
   }
-  return OPENAI_TTS_VOICES.map((name) => ({ name }));
+};
+
+// The list each service last gave on this device, so a failed request still
+// offers that service's own voices, the reader's choice among them, rather
+// than OpenAI's (#7974).
+const SAVED_VOICES_KEY = 'readest-custom-tts-voices';
+type SavedVoices = Record<string, { baseUrl: string; voices: ListedVoice[] }>;
+
+const readSavedVoices = (): SavedVoices => {
+  try {
+    return JSON.parse(localStorage.getItem(SAVED_VOICES_KEY) ?? '{}') as SavedVoices;
+  } catch {
+    return {};
+  }
+};
+
+const savedVoices = (service: CustomTTSService): ListedVoice[] | null => {
+  const saved = readSavedVoices()[service.id];
+  return saved?.baseUrl === service.baseUrl ? saved.voices : null;
+};
+
+const saveVoices = (service: CustomTTSService, voices: ListedVoice[]) => {
+  try {
+    const saved = readSavedVoices();
+    saved[service.id] = { baseUrl: service.baseUrl, voices };
+    localStorage.setItem(SAVED_VOICES_KEY, JSON.stringify(saved));
+  } catch {
+    // No storage here: the list just isn't remembered.
+  }
 };
 
 // MiMo chat completions wraps the generated MP3 in a Base64 audio.data field.
@@ -196,16 +235,43 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     return this.getServices().length > 0 && (await this.isAllowed());
   }
 
+  // Each service's list once known in this session. A service whose request
+  // failed with no list saved is asked again on the next call (the voice list
+  // opening), so a timeout as Read Aloud starts doesn't leave OpenAI's voices
+  // standing in for the whole session.
+  #lists = new Map<string, ListedVoice[]>();
+
+  // The voices a service offers: the names typed for it, else the list it gives.
+  async #serviceVoices(service: CustomTTSService): Promise<ListedVoice[]> {
+    const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
+    if (typed?.length) return typed.map((name) => ({ name }));
+    if (isMiMoService(service)) return MIMO_VOICES;
+    const key = `${service.id} ${service.baseUrl}`;
+    const known = this.#lists.get(key);
+    if (known) return known;
+    const listed = await requestVoiceList(service);
+    if (listed) saveVoices(service, listed);
+    const voices = listed ?? savedVoices(service);
+    if (!voices) return STANDARD_VOICES;
+    this.#lists.set(key, voices);
+    return voices;
+  }
+
   async getAllVoices(): Promise<TTSVoice[]> {
     if (!(await this.init())) return [];
     const services = this.getServices();
-    const lists = await Promise.all(services.map(fetchServiceVoices));
+    const lists = await Promise.all(services.map((service) => this.#serviceVoices(service)));
     return services.flatMap((service, i) =>
-      lists[i]!.map((voice) => ({
-        id: customVoiceId(service.id, voice.name),
-        name: voice.name,
-        lang: voiceLang(voice),
-      })),
+      lists[i]!.map((voice) => {
+        const gender = voiceGender(voice);
+        return {
+          id: customVoiceId(service.id, voice.name),
+          name: voice.label ?? voice.name,
+          literalName: true,
+          lang: voiceLang(voice),
+          ...(gender && { gender }),
+        };
+      }),
     );
   }
 
@@ -213,6 +279,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     return this.getServices().map((service) => ({
       id: `${this.id}:${service.id}`,
       name: service.name,
+      literalName: true,
       voices: voices.filter((voice) => voice.id.startsWith(`${service.id}:`)),
     }));
   }

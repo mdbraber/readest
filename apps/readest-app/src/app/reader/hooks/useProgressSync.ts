@@ -1,3 +1,4 @@
+import { mergeTTSPacks } from '@/utils/ttsPacks';
 import { useCallback, useEffect, useRef } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useEnv } from '@/context/EnvContext';
@@ -12,6 +13,8 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { mergeProofreadRules } from '@/utils/proofread';
 import { resolveReferencePageCount } from '@/utils/progress';
+import { pickNewerUserStylesheets } from '@/utils/userStylesheets';
+import { getStyles } from '@/utils/style';
 import { serializeConfig } from '@/utils/serializer';
 import { CFI } from '@/libs/document';
 import { debounce } from '@/utils/debounce';
@@ -77,6 +80,9 @@ export const useProgressSync = (bookKey: string) => {
   const setViewSettings = useReaderStore((s) => s.setViewSettings);
   const recreateViewer = useReaderStore((s) => s.recreateViewer);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
+  const stylesheetsUpdatedAt = useReaderStore(
+    (s) => s.getViewSettings(bookKey)?.userStylesheetsUpdatedAt,
+  );
   const { envConfig } = useEnv();
   const { settings } = useSettingsStore();
   const { syncedConfigs, syncConfigs } = useSync(bookKey);
@@ -306,12 +312,13 @@ export const useProgressSync = (bookKey: string) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookKey]);
 
-  // Push: auto-push progress when progress changes with a debounce
+  // Push: auto-push progress when progress changes with a debounce, and when
+  // the book's own CSS is applied, which turns no page (#8245).
   useEffect(() => {
     if (!progress?.location || !user) return;
     handleAutoSync();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [progress?.location]);
+  }, [progress?.location, stylesheetsUpdatedAt]);
 
   // Pull: pull progress once when the book is opened, with retry on failure
   useEffect(() => {
@@ -360,6 +367,16 @@ export const useProgressSync = (bookKey: string) => {
     // Base config for the device-agnostic viewSettings merge below (proofread
     // rules, reference page count). Prefer the exact same-file config.
     const syncedConfig = matches.find((c) => c.bookHash === bookHash) ?? matches[0];
+    // Read-aloud packs merge as a union, with no save that would bump
+    // updatedAt: recording audio must never move reading progress. Only this
+    // file's config counts; a sibling hash keeps its audio in another folder.
+    const ttsPacks = mergeTTSPacks(
+      config.ttsPacks,
+      matches.find((c) => c.bookHash === bookHash)?.ttsPacks,
+    );
+    if (ttsPacks && JSON.stringify(ttsPacks) !== JSON.stringify(config.ttsPacks)) {
+      setConfig(bookKey, { ttsPacks });
+    }
     if (syncedConfig) {
       const bookData = getBookData(bookKey);
       const view = getView(bookKey);
@@ -379,20 +396,27 @@ export const useProgressSync = (bookKey: string) => {
       if (exactConfig?.location && isMalformedLocationCfi(exactConfig.location)) {
         exactConfig = { ...exactConfig, location: undefined };
       }
+      // Authoring time of the position this device currently holds. Read live:
+      // a page turned while the pull was in flight must count.
+      const localAuthoredAt = getLocalAuthoredAt(getConfig(bookKey));
       // Furthest reading fraction among sibling copies (same metaHash, different
-      // book_hash). progress[0]/progress[1] compares across re-packaged copies
-      // of the same work; a CFI does not.
+      // book_hash) authored after both this device's and this file's cloud
+      // position. progress[0]/progress[1] compares across re-packaged copies of
+      // the same work; a CFI does not. Filtering first keeps an old furthest
+      // copy from masking a more recent one (#7092).
       const bestSibling = matches
-        .filter((c) => c.bookHash !== bookHash)
+        .filter(
+          (c) =>
+            c.bookHash !== bookHash &&
+            isRemotePositionNewer(getAuthoredAt(c), localAuthoredAt) &&
+            isRemotePositionNewer(getAuthoredAt(c), getAuthoredAt(exactConfig)),
+        )
         .reduce<BookConfig | undefined>(
           (best, c) =>
             (getConfigFraction(c) ?? 0) > (best ? (getConfigFraction(best) ?? 0) : 0) ? c : best,
           undefined,
         );
       const siblingFraction = bestSibling ? (getConfigFraction(bestSibling) ?? 0) : 0;
-      // Authoring time of the position this device currently holds. Read live:
-      // a page turned while the pull was in flight must count.
-      const localAuthoredAt = getLocalAuthoredAt(getConfig(bookKey));
       const exactFraction = exactConfig ? (getConfigFraction(exactConfig) ?? 0) : 0;
       const localFraction = getBookProgress(bookKey)?.fraction ?? getConfigFraction(config) ?? 0;
 
@@ -400,9 +424,7 @@ export const useProgressSync = (bookKey: string) => {
         view &&
         !isPreviewing() &&
         siblingFraction > exactFraction &&
-        siblingFraction > localFraction + SIBLING_FORWARD_EPSILON &&
-        isRemotePositionNewer(getAuthoredAt(bestSibling), localAuthoredAt) &&
-        isRemotePositionNewer(getAuthoredAt(bestSibling), getAuthoredAt(exactConfig))
+        siblingFraction > localFraction + SIBLING_FORWARD_EPSILON
       ) {
         // A sibling copy holds the furthest position after OPDS hash-churn.
         // Apply it ONLY by fraction (goToFraction resolves by cumulative section
@@ -476,9 +498,9 @@ export const useProgressSync = (bookKey: string) => {
           }
         }
       }
-      // Two view settings cross devices; everything else in viewSettings stays
-      // device-local. Both merges accumulate into one updatedViewSettings so a
-      // pull that moves both still writes the config once.
+      // A few view settings cross devices; everything else in viewSettings
+      // stays device-local. The merges accumulate into one updatedViewSettings
+      // so a pull that moves several still writes the config once.
       const localViewSettings = getViewSettings(bookKey);
       if (localViewSettings) {
         let updatedViewSettings = localViewSettings;
@@ -516,6 +538,13 @@ export const useProgressSync = (bookKey: string) => {
         if (mergedPageCount !== (localViewSettings.referencePageCount ?? 0)) {
           updatedViewSettings = { ...updatedViewSettings, referencePageCount: mergedPageCount };
         }
+        // The book's own custom CSS (#8245), on its own clock.
+        const stylesheets = pickNewerUserStylesheets(
+          localViewSettings,
+          syncedConfig.viewSettings,
+          settings.globalViewSettings,
+        );
+        if (stylesheets) updatedViewSettings = { ...updatedViewSettings, ...stylesheets };
         if (updatedViewSettings !== localViewSettings) {
           setViewSettings(bookKey, updatedViewSettings);
           await saveConfig(
@@ -527,11 +556,14 @@ export const useProgressSync = (bookKey: string) => {
           // Refresh a live view so merged rules take effect immediately; a
           // not-yet-rendered view picks them up from viewSettings on first
           // render. Skip while previewing a deep-link target. Only a rule
-          // change needs this — the footer reads the page count straight off
-          // viewSettings on its next render.
+          // change needs this; new stylesheets restyle the view in place, and
+          // the footer reads the page count straight off viewSettings on its
+          // next render.
           const isPreview = useReaderStore.getState().getViewState(bookKey)?.previewMode;
           if (rulesChanged && getView(bookKey) && !isPreview) {
             recreateViewer(envConfig, bookKey);
+          } else if (stylesheets) {
+            getView(bookKey)?.renderer.setStyles?.(getStyles(updatedViewSettings));
           }
         }
       }

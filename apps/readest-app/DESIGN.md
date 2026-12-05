@@ -138,6 +138,58 @@ logical properties.
 case (rare — usually only icon glyphs that have a fixed orientation) should
 be flipped to the logical equivalent.
 
+**What doesn't follow the UI language:**
+
+- **The book.** Its direction comes from the writing mode in Settings, then
+  the book itself (`bookDoc.dir`, its documents), and only then the UI
+  language. The foliate-js renderers set their own direction, and the corner
+  progress readout keeps `dir='ltr'`.
+- **Side panels.** The sidebar and notebook are `dir='rtl'` only for a book
+  paged right to left in an RTL language, and `ltr` otherwise, so the TOC and
+  notes read in the book's direction. A logical class on them never follows
+  the UI. Their chrome does: the headers, tab bars, search bar, chat history,
+  a note's date-and-actions row and the notebook editor set `dir` from
+  `getDirFromUILanguage()`, and book text inside that chrome (excerpts,
+  search terms, chat titles) takes `dir='auto'`. They sit on the UI's edges
+  (sidebar at the start, notebook at the end), so their e-ink rule, drag bar,
+  floating position, safe-area inset and macOS traffic-light room pick a
+  physical side from `getDirFromUILanguage()`.
+- **Page navigation.** The desktop footer and the navigation panel (page
+  arrows, progress slider) take the book's direction from `viewSettings.rtl`,
+  so they turn pages the way the book reads. The selection toolbar and the
+  phone footer's tabs and panels follow the UI like any other chrome.
+- **Left-to-right strings.** A number with an en-US unit or an identifier
+  reads backwards in RTL text. `formatBytes` wraps its result in an LTR
+  isolate; a block of such text takes `dir='ltr'`.
+- **Names on one cut-off line.** A title or name the user or a catalog
+  supplies, shown with `truncate` or `whitespace-nowrap`, takes `dir='auto'`,
+  so an English name in an Arabic UI is cut at its end, not its start. If
+  its box can be wider than the text (a block line, not a flex item sized to
+  its text), also add `[text-align:-webkit-match-parent] [text-align:match-parent]`
+  so a short name still lines up with the UI. Blink and WebKit take the
+  prefixed keyword, Gecko the plain one. Wrapped (`line-clamp`) text keeps
+  its start visible and needs neither, unless a parent sets `nowrap`.
+- **Physical edges and gestures.** A control tied to a screen edge or a swipe
+  axis (the brightness and auto-scroll overlays) keeps `dir='ltr'` with a
+  comment saying why.
+- **Icons.** Directional glyphs (back/forward arrows, chevrons) mirror with
+  `rtl:-scale-x-100` on the icon itself: one class everywhere, and a mirror
+  never turns a glyph upside down the way `rtl:rotate-180` can. Don't swap
+  icons on an `isRtl` flag. Controls that follow the book's page direction
+  (page turn, image viewer) or a physical edge don't mirror, and neither do
+  other icons (search, play, settings). The reader's sidebar and notebook
+  take `dir` from the book, and `rtl:` matches under any `dir="rtl"`
+  ancestor: a panel's for an RTL book, or `<html>`'s around an LTR panel.
+  So icons in them don't take the class: they mirror on a direction set in
+  code. The panel headers follow the UI language, and docked UI follows the
+  panel it docks into (the notebook passes its `dir` to the docked
+  dictionary). `src/__tests__/components/rtl-mirror-icons.test.ts`
+  enforces this.
+
+**Set `dir` only on `<html>`.** `Providers.tsx` sets it from the UI language,
+and every component inherits it. Don't add `dir={getDirFromUILanguage()}` to
+a component; set `dir` on one only for the exceptions above.
+
 #### 2.9 Every panel and sub-page starts with title + description (REQUIRED)
 
 Single-sentence descriptions and helper text omit the final period. Keep normal punctuation
@@ -608,15 +660,26 @@ with the card's own border and double-stack with adjacent rows.
 
 ```tsx
 <div className='hover:bg-base-200/60 focus-within:bg-base-200/60 flex max-w-[60%] items-center rounded-md'>
-  <select className='select h-9 min-w-0 cursor-pointer truncate border-0! bg-transparent! bg-none! pe-1! ps-2! text-end text-sm focus:border-0! focus:shadow-none! focus:outline-hidden! focus:ring-0! open:outline-hidden!'>
+  <select className='select h-9 min-w-0 cursor-pointer truncate border-0! bg-transparent! bg-none! pe-6! ps-2! text-end text-sm focus:border-0! focus:shadow-none! focus:outline-hidden! focus:ring-0! open:outline-hidden!'>
     {/* options */}
   </select>
   <MdArrowDropDown
     aria-hidden='true'
-    className='text-base-content/55 pointer-events-none h-5 w-5 shrink-0'
+    className='text-base-content/55 pointer-events-none -ms-5 h-5 w-5 shrink-0'
   />
 </div>
 ```
+
+The chevron is pulled back over the select's own end padding (`pe-6!` on the
+select, `-ms-5` on the icon), so it sits at the same X as before but inside
+the select's hit area: with `pointer-events-none`, a press on it lands on the
+select and opens the native picker, and a second press closes it (#7650 — a
+chevron drawn *beside* the select looked like a button and did nothing).
+
+Escape in the open picker must close only the picker. `Dialog` listens for
+Escape on its `<dialog>` element natively, which runs before any React
+`onKeyDown` on the select, so `SettingsSelect` stops the key with a native
+listener while the picker is `:open`.
 
 > **Why so many `!` overrides?** daisyui's `.select` and `.input` apply
 > `border-width: 1px` + `border-color` (base-content/20 at rest, `var(--color-base-content)` on
@@ -811,6 +874,8 @@ override layer in `src/styles/globals.css:484-622` that:
 - Adds 1px contrast borders to `.eink-bordered`, `.modal-box`, `.menu-container`,
   `.popup-container`, `.alert`, `.opds-navigation .card`, `.booknote-item`,
   `.bookitem-main`.
+- Draws daisyUI switches in ink: filled knob when on, hollow knob when off, and a dashed
+  track (knob kept on its side) when disabled.
 
 What this means for new components:
 
@@ -822,6 +887,8 @@ What this means for new components:
 | Cancel / secondary action            | `btn-ghost` (no border) | Reads as "outlined" only after pairing with the CTA           |
 | Card / panel using `border-base-200` | `eink-bordered`         | Otherwise the soft border vanishes in eink                    |
 | Modal / Popup                        | (auto)                  | `modal-box` and `.popup-container` are handled in globals.css |
+| Active tab / selected segment        | `eink-bordered`         | Outline the active item instead of a grey fill                |
+| Grey plate behind an icon button     | `eink:bg-transparent`   | The icon (filled vs outline pin, ×) carries the state         |
 
 Verification checklist before shipping a new UI:
 
@@ -847,6 +914,19 @@ Verification checklist before shipping a new UI:
 Readest ships on **macOS, Windows, Linux, iOS, Android, web**. Adwaita is desktop-GNOME-
 native; we adapt where the host OS has strong conventions, but never at the cost of
 identity.
+
+#### Placeholder book covers
+
+Books without usable cover art use the Classic placeholder: a solid muted color,
+thin spine rule, centered serif title, and a small format label and author in the
+grid. Compact list thumbnails show the title alone. Colors come from a fixed
+palette keyed by the book's file hash, so sorting, metadata edits, syncing and
+theme changes do not change the color. These colors are cover art, rather than
+UI surface or brand colors; cream text has at least 4.5:1 contrast on every color.
+E-ink replaces the color with theme paper and ink, opaque rules and a 1px border.
+The explicit Hide Covers setting retains its neutral title panels. A shelf's Plain
+placeholder covers option uses those same panels for books without art and keeps
+real covers.
 
 #### iOS
 

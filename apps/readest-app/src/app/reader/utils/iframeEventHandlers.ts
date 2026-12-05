@@ -1,9 +1,13 @@
 import { DOUBLE_CLICK_INTERVAL_THRESHOLD_MS, LONG_HOLD_THRESHOLD } from '@/services/constants';
 import { eventDispatcher } from '@/utils/event';
+import type { ImageViewerGesture, ViewSettings } from '@/types/book';
 import { findGlossWord } from '@/app/reader/utils/wordlensRuby';
+import { xrayNameAt } from '@/app/reader/utils/xrayNames';
 import { TURN_GESTURE_LEFT_INSET_ATTRIBUTE } from './brightnessGesture';
+import { getReadingSurfaceModal, hasReaderModal } from './readerOverlay';
 import { hasScrollRoomY } from './wheelGesture';
 import { toParentViewportPoint } from './annotatorUtil';
+import { isTextAtPoint } from './crossDocSelection';
 import {
   createTurnGestureIntent,
   NATIVE_CAPTURED_TURN_ATTRIBUTE,
@@ -28,6 +32,32 @@ interface TouchGesture {
   turnIntent?: TurnGestureIntent;
 }
 const touchGestures = new Map<string, TouchGesture>();
+
+// Each open book's gesture for the image viewer, kept in step by the reader.
+const imageViewerGestures = new Map<string, ImageViewerGesture>();
+export const setImageViewerGesture = (bookKey: string, gesture: ImageViewerGesture) => {
+  imageViewerGestures.set(bookKey, gesture);
+};
+export const getImageViewerGesture = (bookKey: string) => imageViewerGestures.get(bookKey) ?? 'tap';
+
+// A comic or PDF page is all image, so a tap there turns the page or shows the
+// toolbar unless the book is set to open its images on a tap (#7145).
+export const resolveImageViewerGesture = (
+  viewSettings: Pick<ViewSettings, 'imageViewerGesture'>,
+  isFixedLayout: boolean,
+): ImageViewerGesture => viewSettings.imageViewerGesture ?? (isFixedLayout ? 'longPress' : 'tap');
+
+const imageHoldClicks = new Map<string, { target: EventTarget; until: number }>();
+export const setImageHoldClick = (bookKey: string, target: EventTarget | null) => {
+  if (target)
+    imageHoldClicks.set(bookKey, { target, until: Date.now() + SYNTHESIZED_CLICK_SUPPRESSION_MS });
+  else imageHoldClicks.delete(bookKey);
+};
+export const releaseImageHoldClick = (bookKey: string) => {
+  const hold = imageHoldClicks.get(bookKey);
+  if (hold) hold.until = Date.now() + SYNTHESIZED_CLICK_SUPPRESSION_MS;
+};
+
 const suppressedSwipeClicks = new Map<string, { until: number; endX: number; endY: number }>();
 interface LayeredTurnTouchClaim {
   claimed: boolean;
@@ -165,7 +195,23 @@ const suppressDomClick = (event: MouseEvent) => {
   event.stopImmediatePropagation();
 };
 
+// Documents whose last mouse release dismissed the selection toolbar. Its click
+// still reaches highlights and links, but doesn't turn the page (#7361).
+const selectionDismissClicks = new WeakSet<EventTarget>();
+
+export const markSelectionDismissClick = (doc: Document) => {
+  selectionDismissClicks.add(doc);
+};
+
 const consumeSuppressedDomClick = (bookKey: string, event: MouseEvent, now: number) => {
+  const imageHold = imageHoldClicks.get(bookKey);
+  if (imageHold) {
+    imageHoldClicks.delete(bookKey);
+    if (now <= imageHold.until && event.target === imageHold.target) {
+      suppressDomClick(event);
+      return true;
+    }
+  }
   const suppressedSwipe = suppressedSwipeClicks.get(bookKey);
   if (suppressedSwipe) {
     if (now > suppressedSwipe.until) {
@@ -191,11 +237,27 @@ const consumeSuppressedDomClick = (bookKey: string, event: MouseEvent, now: numb
   return false;
 };
 
-// Runs before Foliate's bubble-phase link handler. Only recognized swipes are
-// intercepted here; ordinary clicks retain their existing listener order and
-// link/media/footnote behavior.
-export const handleClickCapture = (bookKey: string, event: MouseEvent) => {
-  consumeSuppressedDomClick(bookKey, event, Date.now());
+// Runs before Foliate's bubble-phase link handler, so a held linked image can
+// open the viewer without also following its link.
+export const handleClickCapture = (bookKey: string, event: MouseEvent, isFixedLayout = false) => {
+  if (consumeSuppressedDomClick(bookKey, event, Date.now())) return;
+  const element = event.target as HTMLElement | null;
+  if (
+    isFixedLayout ||
+    isMouseDown ||
+    longHoldTimeout ||
+    getImageViewerGesture(bookKey) !== 'longPress' ||
+    !element?.closest('a[href]') ||
+    opensNote(element) ||
+    element.closest(
+      '.js_readerFooterNote, .zhangyue-footnote, .duokan-footnote, .qqreader-footnote',
+    )
+  )
+    return;
+  const media = detectMediaTarget(element);
+  if (media?.elementType !== 'image') return;
+  suppressDomClick(event);
+  window.postMessage({ type: 'iframe-open-media', bookKey, ...media }, '*');
 };
 
 // The event's position in main-window viewport coordinates: iframe client
@@ -241,6 +303,30 @@ const getKeyStatus = (event?: MouseEvent | WheelEvent | TouchEvent) => {
 };
 
 export const handleKeydown = (bookKey: string, event: KeyboardEvent) => {
+  // A modal dialog owns the keys, even when focus slipped into the book: they
+  // must not turn the page behind it (#7732). A popup over the book (the
+  // instant dictionary) is not modal: Escape typed in the book closes it.
+  if (hasReaderModal()) {
+    // This book's Paragraph Mode handles the key as if typed on it, so Up/Down
+    // still step its paragraphs, and takes focus back (#8263).
+    const surface = getReadingSurfaceModal(bookKey);
+    if (!surface) return;
+    surface.focus({ preventScroll: true });
+    const { key, code, ctrlKey, shiftKey, altKey, metaKey, repeat } = event;
+    const forwarded = new KeyboardEvent('keydown', {
+      key,
+      code,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey,
+      repeat,
+      bubbles: true,
+      cancelable: true,
+    });
+    if (!surface.dispatchEvent(forwarded)) event.preventDefault();
+    return;
+  }
   const target = event.target as HTMLElement | null;
   const interactiveTarget =
     !!target?.isContentEditable ||
@@ -326,7 +412,10 @@ export const handleKeyup = (bookKey: string, event: KeyboardEvent) => {
 };
 
 export const handleMousedown = (bookKey: string, event: MouseEvent) => {
+  // Some PDF releases dismiss the selection without generating a click.
+  if (event.currentTarget) selectionDismissClicks.delete(event.currentTarget);
   isMouseDown = true;
+  if (longHoldTimeout) clearTimeout(longHoldTimeout);
   longHoldTimeout = setTimeout(() => {
     longHoldTimeout = null;
   }, LONG_HOLD_THRESHOLD);
@@ -462,7 +551,7 @@ const pagesCovered = (element: Element) => {
   return (width * height) / pageArea;
 };
 
-const detectMediaTarget = (target: HTMLElement | null): MediaTarget | null => {
+export const detectMediaTarget = (target: HTMLElement | null): MediaTarget | null => {
   if (!target) return null;
   if (target.localName === 'img') {
     return { elementType: 'image', src: (target as HTMLImageElement).src };
@@ -501,6 +590,16 @@ export const getContextMenuImage = (
   if (media?.elementType === 'image') return () => fetch(media.src).then((res) => res.blob());
   const doc = target.ownerDocument as PDFPageDocument;
   return doc.getImageAt?.(event.clientX, event.clientY) ?? null;
+};
+
+// A hold on blank table space, with no text selected in the section.
+const isBlankTableHold = (event: MouseEvent) => {
+  const doc = (event.target as Node | null)?.ownerDocument;
+  return (
+    !!doc &&
+    doc.getSelection()?.isCollapsed !== false &&
+    !isTextAtPoint(doc, event.clientX, event.clientY)
+  );
 };
 
 // A full-bleed cover or full-page illustration spans the page-turn zones, so
@@ -555,6 +654,26 @@ export const handleClick = (
 ) => {
   const now = Date.now();
   if (consumeSuppressedDomClick(bookKey, event, now)) return;
+  // A tap the book's own script handled (it cancelled the click; Foliate
+  // cancels only link clicks), or one on a form control or its label in the
+  // book, belongs to the book, e.g. a Go diagram's replay controls (#7769).
+  // It still counts as a click, so a page turn pending from the tap before it
+  // is cancelled.
+  const tapped = event.target as Element | null;
+  if (
+    (event.defaultPrevented && !tapped?.closest('a[href]')) ||
+    tapped?.closest('button, input, select, textarea, label')
+  ) {
+    lastClickTime = now;
+    return;
+  }
+  const dismissedSelection =
+    !!event.currentTarget &&
+    event.button === 0 &&
+    event.detail > 0 &&
+    selectionDismissClicks.delete(event.currentTarget);
+  // Decide at release; waiting for a possible double-click must not extend a hold.
+  const isLongHold = !longHoldTimeout;
 
   if (!doubleClickDisabled.current && now - lastClickTime < DOUBLE_CLICK_INTERVAL_THRESHOLD_MS) {
     lastClickTime = now;
@@ -619,13 +738,21 @@ export const handleClick = (
     // popup/navigation behavior. Fixed-layout pages (comics/manga) keep
     // tap-to-turn, so their media rides along on the single click like media
     // filling a reflowable page, and a linked image there stays a link.
-    const media =
+    const target =
       !footnote && !opensNote(element) && !(isFixedLayout && element?.closest('a'))
         ? detectMediaTarget(element)
         : null;
+    // A book whose images and tables open on a long press taps through them
+    // (#7145, #6872). A hold on a table's text, or a drag selecting it, is
+    // left to text selection.
+    const longPressMedia = getImageViewerGesture(bookKey) === 'longPress' ? target : null;
+    const heldMedia =
+      longPressMedia?.elementType === 'table' && !isBlankTableHold(event) ? null : longPressMedia;
+    const media = longPressMedia ? null : target;
     const pageMedia = media && element && (isFixedLayout || fillsPage(element)) ? media : null;
     if (
       !media &&
+      !(heldMedia && isLongHold) &&
       element?.closest('sup, a, audio, video') &&
       !element?.closest('a.duokan-footnote:not([href])')
     ) {
@@ -653,8 +780,10 @@ export const handleClick = (
       return;
     }
 
-    // if long hold is detected, we don't want to send single click event
-    if (!longHoldTimeout) {
+    // if long hold is detected, we don't want to send single click event; a
+    // mouse held on an image or table is the long press that opens the viewer.
+    if (isLongHold) {
+      if (heldMedia) window.postMessage({ type: 'iframe-open-media', bookKey, ...heldMedia }, '*');
       return;
     }
 
@@ -664,6 +793,14 @@ export const handleClick = (
     if (glossWord) {
       const ruby = element?.closest('ruby.wl-gloss') ?? null;
       eventDispatcher.dispatch('wordlens-dictionary', { bookKey, element: ruby, word: glossWord });
+      return;
+    }
+
+    // X-Ray: a tap on a name it underlines opens what it knows (#8015).
+    const xrayName = element && xrayNameAt(element.ownerDocument, event.clientX, event.clientY);
+    if (xrayName) {
+      const { clientX: x, clientY: y } = event;
+      eventDispatcher.dispatch('xray-name', { bookKey, range: xrayName, x, y });
       return;
     }
 
@@ -677,6 +814,7 @@ export const handleClick = (
       return;
     }
 
+    if (dismissedSelection) return;
     window.postMessage(
       {
         type: 'iframe-single-click',
@@ -696,9 +834,9 @@ export const handleClick = (
   };
   if (!doubleClickDisabled.current) {
     setTimeout(() => {
-      if (Date.now() - lastClickTime >= DOUBLE_CLICK_INTERVAL_THRESHOLD_MS) {
-        postSingleClick();
-      }
+      // No click came since this one. Timed from now instead, a timer the
+      // thread ran late (#8018) reads a double-click as a single one.
+      if (lastClickTime === now) postSingleClick();
     }, DOUBLE_CLICK_INTERVAL_THRESHOLD_MS);
   } else {
     // Mouse clicks remain synchronous. A touch-synthesized click waits one
@@ -829,6 +967,27 @@ const handleTouchEv = (bookKey: string, event: TouchEvent, type: string) => {
 
 export const handleTouchStart = (bookKey: string, event: TouchEvent) => {
   handleTouchEv(bookKey, event, 'iframe-touchstart');
+  // A zoom change mid-gesture (an edge turn resets a zoomed PDF page) rebuilds
+  // the pdf.js text layer. A touch that began on one of its spans keeps
+  // targeting the detached span, so its later events never reach the
+  // document. Forward them from the span, only once it is detached.
+  const target = event.target as Node | null;
+  if (!target?.addEventListener || target === event.currentTarget) return;
+  const forward = (type: string) => (e: Event) => {
+    if (!target.isConnected) handleTouchEv(bookKey, e as TouchEvent, type);
+  };
+  const onMove = forward('iframe-touchmove');
+  const onEnd = forward('iframe-touchend');
+  const onCancel = forward('iframe-touchcancel');
+  const release = (e: Event) => {
+    target.removeEventListener('touchmove', onMove);
+    target.removeEventListener('touchend', release);
+    target.removeEventListener('touchcancel', release);
+    (e.type === 'touchend' ? onEnd : onCancel)(e);
+  };
+  target.addEventListener('touchmove', onMove, { passive: false });
+  target.addEventListener('touchend', release, { passive: false });
+  target.addEventListener('touchcancel', release);
 };
 
 export const handleTouchMove = (bookKey: string, event: TouchEvent) => {

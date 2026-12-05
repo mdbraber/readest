@@ -1,6 +1,6 @@
 import { partialMD5 } from './md5';
 import { getBaseFilename } from './path';
-import { detectLanguage } from './lang';
+import { detectLanguage, LANGUAGE_SAMPLE_MAX_CHARS } from './lang';
 import { configureZip } from './zip';
 
 interface Metadata {
@@ -135,6 +135,16 @@ const CJK_VOLUME_HEADING = new RegExp(
   `第[ 　]*[${CJK_NUMBER_CHARS}][ 　${CJK_NUMBER_CHARS}]*(卷|本|册|冊|部)`,
 );
 
+// A byte order mark names the encoding outright, so it is read before any
+// guessing. UTF-16 text that is mostly ASCII is also valid UTF-8 once the BOM
+// is skipped (every other byte is NUL), so the UTF-8 checks would claim it.
+const encodingFromBom = (bytes: Uint8Array): string | undefined => {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'utf-8';
+  return undefined;
+};
+
 export class TxtToEpubConverter {
   public async convert(options: Txt2EpubOptions): Promise<ConversionResult> {
     if (options.file.size <= LARGE_TXT_THRESHOLD_BYTES) {
@@ -168,7 +178,7 @@ export class TxtToEpubConverter {
     } catch {}
     const headerAuthor = isPlausibleAuthorName(matchedAuthor) ? matchedAuthor : '';
     const author = headerAuthor || filenameMeta.author || providedAuthor || '';
-    const language = providedLanguage || detectLanguage(fileHeader);
+    const language = providedLanguage || detectLanguage(txtContent);
     // console.log(`Detected language: ${language}`);
     const identifier = await partialMD5(txtFile);
     const metadata = { bookTitle, author, language, identifier };
@@ -214,10 +224,13 @@ export class TxtToEpubConverter {
     const filenameMeta = extractTxtFilenameMetadata(txtFile.name);
     const bookTitle = filenameMeta.title;
     const fileName = `${bookTitle}.epub`;
+    // The language is read from a longer sample than the author (#7435).
+    // LANGUAGE_SAMPLE_MAX_CHARS fits in HEADER_TEXT_MAX_BYTES even at 4 bytes a
+    // character, so both paths see the same sample.
     const fileHeader = await this.readHeaderTextFromFile(
       txtFile,
       runtimeEncoding,
-      HEADER_TEXT_MAX_CHARS,
+      LANGUAGE_SAMPLE_MAX_CHARS,
       HEADER_TEXT_MAX_BYTES,
     );
 
@@ -377,6 +390,8 @@ export class TxtToEpubConverter {
     const headSampleSize = Math.min(file.size, ENCODING_HEAD_SAMPLE_BYTES);
     const headBuffer = await file.slice(0, headSampleSize).arrayBuffer();
     const headSample = new Uint8Array(headBuffer);
+    const bomEncoding = encodingFromBom(headSample);
+    if (bomEncoding) return bomEncoding;
 
     try {
       this.assertStrictUtf8Sample(headSample);
@@ -411,18 +426,6 @@ export class TxtToEpubConverter {
         console.log('Treating as UTF-8 despite some invalid sequences');
         return 'utf-8';
       }
-    }
-
-    if (headSample[0] === 0xff && headSample[1] === 0xfe) {
-      return 'utf-16le';
-    }
-
-    if (headSample[0] === 0xfe && headSample[1] === 0xff) {
-      return 'utf-16be';
-    }
-
-    if (headSample[0] === 0xef && headSample[1] === 0xbb && headSample[2] === 0xbf) {
-      return 'utf-8';
     }
 
     const sample = headSample.slice(0, Math.min(1024, headSample.length));
@@ -559,9 +562,10 @@ export class TxtToEpubConverter {
     providedAuthor?: string,
     providedLanguage?: string,
   ): { author: string; language: string } {
+    const authorHeader = fileHeader.slice(0, HEADER_TEXT_MAX_CHARS);
     const authorMatch =
-      fileHeader.match(/[【\[]?作者[】\]]?[:：\s]\s*(.+)\r?\n/) ||
-      fileHeader.match(/[【\[]?\s*(.+)\s+著\s*[】\]]?\r?\n/);
+      authorHeader.match(/[【\[]?作者[】\]]?[:：\s]\s*(.+)\r?\n/) ||
+      authorHeader.match(/[【\[]?\s*(.+)\s+著\s*[】\]]?\r?\n/);
     let matchedAuthor = authorMatch ? authorMatch[1]!.trim() : '';
     try {
       matchedAuthor = matchedAuthor.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '');
@@ -962,6 +966,8 @@ export class TxtToEpubConverter {
   private detectEncoding(buffer: ArrayBuffer): string | undefined {
     const utf8HeadSampleSize = Math.min(buffer.byteLength, 64 * 1024);
     const utf8HeadSample = buffer.slice(0, utf8HeadSampleSize);
+    const bomEncoding = encodingFromBom(new Uint8Array(utf8HeadSample));
+    if (bomEncoding) return bomEncoding;
 
     try {
       this.assertStrictUtf8Sample(new Uint8Array(utf8HeadSample));
@@ -999,20 +1005,6 @@ export class TxtToEpubConverter {
         return 'utf-8';
       }
       // If UTF-8 decoding fails, try to detect other encodings
-    }
-
-    const headerBytes = new Uint8Array(buffer.slice(0, 4));
-
-    if (headerBytes[0] === 0xff && headerBytes[1] === 0xfe) {
-      return 'utf-16le';
-    }
-
-    if (headerBytes[0] === 0xfe && headerBytes[1] === 0xff) {
-      return 'utf-16be';
-    }
-
-    if (headerBytes[0] === 0xef && headerBytes[1] === 0xbb && headerBytes[2] === 0xbf) {
-      return 'utf-8';
     }
 
     // Analyze a sample of the content to guess between common East Asian encodings
