@@ -106,6 +106,7 @@
 		4C4A7AE08BDD49657A0C749E /* mod.rs */ = {isa = PBXFileReference; path = mod.rs; sourceTree = "<group>"; };
 		57535F4C21FEA405C0A45945 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		576303E7E1596790E0DEF8DC /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
+		576C231091703FB4DF86DF95 /* cef_local_network.rs */ = {isa = PBXFileReference; path = cef_local_network.rs; sourceTree = "<group>"; };
 		5D765B7634BFC9B2D619B82E /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
 		60661C103F0FF9B56906D570 /* ReadestWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadestWidgetBundle.swift; sourceTree = "<group>"; };
 		661E6D88481643D5928A8853 /* discord_rpc.rs */ = {isa = PBXFileReference; path = discord_rpc.rs; sourceTree = "<group>"; };
@@ -124,6 +125,7 @@
 		A02C074BB1C537B8020DB593 /* system_dictionary.rs */ = {isa = PBXFileReference; path = system_dictionary.rs; sourceTree = "<group>"; };
 		A0DE694F3B19C2314840C5B2 /* linux_display.rs */ = {isa = PBXFileReference; path = linux_display.rs; sourceTree = "<group>"; };
 		A37E99A73D229E08C8B46AEB /* epub_parser.rs */ = {isa = PBXFileReference; path = epub_parser.rs; sourceTree = "<group>"; };
+		A45F344EB15EADF76D796584 /* explorer_thumbnails.rs */ = {isa = PBXFileReference; path = explorer_thumbnails.rs; sourceTree = "<group>"; };
 		A6F7D4232EC1A743CA6CB256 /* CarPlayBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CarPlayBootstrap.m; sourceTree = "<group>"; };
 		A7318D4877A991A1DAB79861 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
 		A77628B94260724841CB0C1F /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
@@ -131,6 +133,7 @@
 		AF314D0DE71EED6A946E0616 /* mobi_parser.rs */ = {isa = PBXFileReference; path = mobi_parser.rs; sourceTree = "<group>"; };
 		B16A12C78C47C4990EB4A028 /* apple_auth.rs */ = {isa = PBXFileReference; path = apple_auth.rs; sourceTree = "<group>"; };
 		B42BFD7AF06863E285231951 /* service.rs */ = {isa = PBXFileReference; path = service.rs; sourceTree = "<group>"; };
+		B54784C0F9E4197FF454E3C0 /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
 		BAD20961DC66C6D576E1F60B /* ReadestWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ReadestWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		BCA8326B80185C005BAEFBEE /* browser_cookies_macos.rs */ = {isa = PBXFileReference; path = browser_cookies_macos.rs; sourceTree = "<group>"; };
 		BF6CBF86E39770276E8FAFB4 /* sentry_config.rs */ = {isa = PBXFileReference; path = sentry_config.rs; sourceTree = "<group>"; };
@@ -138,6 +141,7 @@
 		C5052368822445B8F6FC0638 /* ReadestWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ReadestWidget.entitlements; sourceTree = "<group>"; };
 		C742EDCA9A29C9DF8C15C058 /* web_browser.rs */ = {isa = PBXFileReference; path = web_browser.rs; sourceTree = "<group>"; };
 		CB595336F6275E2B879AF397 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		D1CCFB3CF4AB41688C5126B9 /* web_browser_image_selection.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = web_browser_image_selection.js; sourceTree = "<group>"; };
 		D3F4A4DF56E899C9DB0B7D60 /* eink.rs */ = {isa = PBXFileReference; path = eink.rs; sourceTree = "<group>"; };
 		DA8D2624D1A25038720CB179 /* web_browser_chrome.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = web_browser_chrome.js; sourceTree = "<group>"; };
 		DA9FF95ECB8485429A7B000C /* media_proxy.rs */ = {isa = PBXFileReference; path = media_proxy.rs; sourceTree = "<group>"; };
@@ -244,6 +248,14 @@
 			path = android;
 			sourceTree = "<group>";
 		};
+		2FB21E2BD03D75C169D20A5E /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+				3E60E9E90FC306D4F0F35FDF /* release */,
+			);
+			path = arm64;
+			sourceTree = "<group>";
+		};
 		3ABE44D21683D1A3A9053FF4 /* macos */ = {
 			isa = PBXGroup;
 			children = (
@@ -259,9 +271,18 @@
 			path = macos;
 			sourceTree = "<group>";
 		};
+		3E60E9E90FC306D4F0F35FDF /* release */ = {
+			isa = PBXGroup;
+			children = (
+				B54784C0F9E4197FF454E3C0 /* libapp.a */,
+			);
+			path = release;
+			sourceTree = "<group>";
+		};
 		60924896DC53876DC5E00FC4 /* Externals */ = {
 			isa = PBXGroup;
 			children = (
+				2FB21E2BD03D75C169D20A5E /* arm64 */,
 			);
 			path = Externals;
 			sourceTree = "<group>";
@@ -326,6 +347,7 @@
 		C41C744CD45746D97A7E1DC3 /* windows */ = {
 			isa = PBXGroup;
 			children = (
+				A45F344EB15EADF76D796584 /* explorer_thumbnails.rs */,
 				FF84C225AF4E94849713D59C /* mod.rs */,
 			);
 			path = windows;
@@ -355,6 +377,7 @@
 				0D92FB4C40585EDE819D6BA8 /* backup_zip.rs */,
 				BCA8326B80185C005BAEFBEE /* browser_cookies_macos.rs */,
 				69523F4A6811579F83133220 /* browser_fetch.rs */,
+				576C231091703FB4DF86DF95 /* cef_local_network.rs */,
 				1A5492F8B4749D670A93DE66 /* clip_url.rs */,
 				30CB8F1AC9DBB2A865506E3D /* comic_parser.rs */,
 				873BB175A0D9F18545083504 /* cover_thumbnail.rs */,
@@ -378,6 +401,7 @@
 				282EE616A1F2B81C6121C9B6 /* transfer_file.rs */,
 				14EF9B905B8F7B3D2B235F06 /* web_browser_capture.js */,
 				DA8D2624D1A25038720CB179 /* web_browser_chrome.js */,
+				D1CCFB3CF4AB41688C5126B9 /* web_browser_image_selection.js */,
 				C742EDCA9A29C9DF8C15C058 /* web_browser.rs */,
 				3C76FEE05802FC0886EA9BFA /* window_state.rs */,
 				2D86805A2877EA3ADDDC28F8 /* android */,
@@ -387,6 +411,13 @@
 			);
 			name = src;
 			path = ../../src;
+			sourceTree = "<group>";
+		};
+		"TEMP_A2CDD2F8-37DC-43AD-99EE-09293BE5A754" /* x86_64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = x86_64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -459,7 +490,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					004FF73D61EDB0623C953EBF = {
 						DevelopmentTeam = D3S5M885YQ;
@@ -627,7 +658,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Readest_iOS/Readest_iOS.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 0.12.16;
+				CURRENT_PROJECT_VERSION = 0.12.26;
 				DEVELOPMENT_TEAM = "D3S5M885YQ";
 				EMBEDDED_CONTENT_CONTAINS_SWIFT_CODE = YES;
 				ENABLE_BITCODE = NO;
@@ -726,7 +757,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Readest_iOS/Readest_iOS.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 0.12.16;
+				CURRENT_PROJECT_VERSION = 0.12.26;
 				DEVELOPMENT_TEAM = "D3S5M885YQ";
 				EMBEDDED_CONTENT_CONTAINS_SWIFT_CODE = YES;
 				ENABLE_BITCODE = NO;

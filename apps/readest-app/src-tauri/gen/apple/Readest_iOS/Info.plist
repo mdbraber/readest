@@ -13,9 +13,9 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.12.16</string>
+	<string>0.12.26</string>
 	<key>CFBundleVersion</key>
-	<string>0.12.16</string>
+	<string>0.12.26</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>UILaunchStoryboardName</key>
@@ -556,5 +556,9 @@
 			</array>
 		</dict>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 </dict>
 </plist>
